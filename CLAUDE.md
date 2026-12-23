@@ -17,6 +17,7 @@ npm run dev
 npm run typecheck
 npm run build
 npm run test:e2e       # Playwright; needs the throwaway Stratus below on 127.0.0.1:8001
+npm run test:e2e:local # starts that Stratus from a local barnowlsnest/stratus:latest, runs the tests, always stops it
 docker build -t stratus-ui .
 ```
 
@@ -51,7 +52,7 @@ The `e2e` job swaps in `ts-stratus` from its default branch (not the pin) and bu
 Never write to a real server to test. Start a throwaway one and name it explicitly with `?conn=<id>`:
 
 ```bash
-docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.6.0   # or any release tag
+docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.9.1   # or any release tag
 docker run -d --rm --name stratus-scratch -e WAL_DIR=/usr/wal -e HOST=0.0.0.0 \
   -p 127.0.0.1:8001:8000 stratus-e2e
 ```
