@@ -48,7 +48,7 @@ jobs:
       # Replaces the pinned commit for this job only; package.json and the lockfile stay as they are.
       - name: Install ts-stratus from its default branch
         run: |
-          npm install --no-save --no-audit --no-fund github:barnowlsnest/ts-stratus
+          npm install --no-save --no-audit --no-fund --allow-git=all github:barnowlsnest/ts-stratus
           node -p "'ts-stratus ' + require('./node_modules/.package-lock.json').packages['node_modules/ts-stratus'].resolved"
       - run: npm run typecheck
       - name: Find the latest Stratus release

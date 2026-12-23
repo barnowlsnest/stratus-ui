@@ -11,23 +11,24 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:local": "docker run -d --rm --name stratus-scratch -e WAL_DIR=/usr/wal -e HOST=0.0.0.0 -p 127.0.0.1:8001:8000 barnowlsnest/stratus:latest && playwright test; status=$?; docker stop stratus-scratch >/dev/null 2>&1; exit $status"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",
-    "next": "^16.4.3",
+    "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
-    "ts-stratus": "github:barnowlsnest/ts-stratus#43960dacbbea0334f6e3633c7f77f633463feff7"
+    "ts-stratus": "github:barnowlsnest/ts-stratus#aad78715a1252d541780ba0e7a9938d9446bf62d"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
-    "@tailwindcss/postcss": "^4.3.3",
-    "@types/node": "^22.20.5",
-    "@types/react": "^19.3.0",
+    "@playwright/test": "^1.66.1",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "tailwindcss": "^4.3.3",
-    "typescript": "^6.0.3"
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2"
   }
 }

@@ -63,7 +63,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the typecheck, the build, a Doc
 The tests drive the production build through its API and a real browser, against a real Stratus. They write and delete records, so they only ever talk to `127.0.0.1:8001`, a throwaway server you start first:
 
 ```bash
-docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.6.0   # or any release tag
+docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.9.1   # or any release tag
 docker run -d --rm --name stratus-scratch -e WAL_DIR=/usr/wal -e HOST=0.0.0.0 \
   -p 127.0.0.1:8001:8000 stratus-e2e
 
@@ -71,6 +71,8 @@ npx playwright install chromium    # once
 npm run test:e2e
 docker stop stratus-scratch
 ```
+
+If you have a local `barnowlsnest/stratus:latest` image, `npm run test:e2e:local` does the last three steps for you: it starts the throwaway server from that image, runs the tests, and stops the server whether they pass or fail. The image is not published, so build it yourself first.
 
 CI uses the latest Stratus release, built from source, and the latest commit on the `ts-stratus` default branch, not the commit pinned in `package.json`. A new upstream release can therefore fail a pull request that changed nothing related.
 
