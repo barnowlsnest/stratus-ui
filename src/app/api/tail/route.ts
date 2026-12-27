@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { connectionFor, fail, parseId, topicFor } from "@/lib/server/api";
-import { openTail, StratusError, toError, toRecord } from "@/lib/server/stratus";
+import { firstIdSince, openTail, StratusError, toError, toRecord } from "@/lib/server/stratus";
+import { parseInstant } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +21,10 @@ function invalid(req: NextRequest, error: string): Response {
   return wantsEvents(req) ? sseError(error) : NextResponse.json({ error }, { status: 400 });
 }
 
-/** Live tail as server-sent events: `records`, then `end` or `error`. */
+/**
+ * Live tail as server-sent events: `records`, then `end` or `error`. It starts at the ID `start`,
+ * or at the first record written since the time `since`; then a `start` event names that ID first.
+ */
 export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams;
   const start = parseId(q.get("start"));
@@ -30,10 +34,17 @@ export async function GET(req: NextRequest) {
   if (max > MAX_RECORDS || timeout > MAX_TIMEOUT_SEC) {
     return invalid(req, `max is at most ${MAX_RECORDS} and timeout at most ${MAX_TIMEOUT_SEC}s`);
   }
+  const since = q.get("since") ? parseInstant(q.get("since") ?? "") : undefined;
+  if (since === null) return invalid(req, "since must be a time like 2026-01-02T09:00:00Z");
+  if (since && start) return invalid(req, "pass start or since, not both");
   // Creating the client reads any CA file, so it can throw as well as the connection lookup.
   let records: ReturnType<typeof openTail>;
+  let from = start || 1;
   try {
-    records = openTail(await connectionFor(req), topicFor(req), start || 1, max || 100, timeout || 30);
+    const topic = topicFor(req);
+    const conn = await connectionFor(req);
+    if (since) from = await firstIdSince(conn, topic, since);
+    records = openTail(conn, topic, from, max || 100, timeout || 30);
   } catch (e) {
     const err = toError(e);
     return wantsEvents(req) ? sseError(err.message, err.code) : fail(err);
@@ -44,6 +55,9 @@ export async function GET(req: NextRequest) {
   // HTTP response, so a slow client slows the tail instead of growing a queue in memory.
   const body = new ReadableStream<Uint8Array>(
     {
+      start(controller) {
+        if (since) controller.enqueue(encoder.encode(sse("start", { id: from })));
+      },
       async pull(controller) {
         try {
           if (req.signal.aborted) {

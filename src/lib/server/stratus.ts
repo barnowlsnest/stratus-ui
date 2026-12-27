@@ -1,7 +1,7 @@
 import "server-only";
 import { status, type ServiceError } from "@grpc/grpc-js";
 import { createStratusClient, type OutputRecord, type Range, type StratusClient } from "ts-stratus";
-import type { AddResult, DeleteResult, StreamInfo, StreamRange, StreamRecord } from "@/lib/types";
+import type { AddResult, DeleteResult, StreamInfo, StreamRange, StreamRecord, TimePage } from "@/lib/types";
 import type { Connection } from "./connections";
 
 /** One response is held in memory whole; a range of very large records past this is refused instead. */
@@ -94,18 +94,61 @@ const toInfo = (info: Awaited<ReturnType<StratusClient["getStreamInfo"]>>): Stre
   range: range(info.range),
   cached: safe(info.cachedRecords),
   disk: safe(info.fsRecords),
+  maxRange: safe(info.maxRangeRecords),
 });
 
-export async function readRange(c: Connection, topic: string, startId: number, endId: number): Promise<StreamRecord[]> {
+/** Reads a range in calls of at most `maxRange` records (see StreamInfo), as the server refuses a longer one. */
+export async function readRange(c: Connection, topic: string, startId: number, endId: number, maxRange: number): Promise<StreamRecord[]> {
+  const step = maxRange || endId - startId + 1;
+  const records: StreamRecord[] = [];
+  let bytes = 0;
+  for (let from = startId; from <= endId; from += step) {
+    for (const r of await readChunk(c, topic, from, Math.min(from + step - 1, endId))) {
+      bytes += r.rawData.length;
+      records.push(toRecord(r));
+    }
+    if (bytes > MAX_RESPONSE_BYTES) throw new StratusError("RESOURCE_EXHAUSTED: the records are too large to load at once; narrow the range", "RESOURCE_EXHAUSTED");
+  }
+  return records;
+}
+
+async function readChunk(c: Connection, topic: string, startId: number, endId: number): Promise<OutputRecord[]> {
   try {
-    const records = await run(() => clientFor(c).readRange(startId, endId, { topic, deadlineMs: 10_000 }));
-    return records.map(toRecord);
+    return await run(() => clientFor(c).readRange(startId, endId, { topic, deadlineMs: 10_000 }));
   } catch (e) {
     // An empty stream, or a window outside it, simply has nothing to show.
     if (e instanceof StratusError && e.code === "OUT_OF_RANGE") return [];
     if (e instanceof StratusError && e.code === "RESOURCE_EXHAUSTED") throw new StratusError(`${e.message} (the response is too large to load; narrow the range)`, e.code);
     throw e;
   }
+}
+
+/** One page of the records written from `start` to `end`, both included. None is an empty page, not an error. */
+export async function findByTime(c: Connection, topic: string, start: Date, end: Date | undefined, token = ""): Promise<TimePage> {
+  try {
+    const page = await run(() =>
+      clientFor(c).findByTime(start, {
+        // The server compares nanoseconds and the console shows milliseconds: take the end's whole millisecond.
+        end: end && BigInt(end.getTime()) * 1_000_000n + 999_999n,
+        token,
+        topic,
+        deadlineMs: 10_000,
+      }),
+    );
+    return { records: page.records.map((r) => ({ ...toRecord(r), writtenAt: r.writtenAt.toISOString() })), nextToken: page.nextToken };
+  } catch (e) {
+    if (e instanceof StratusError && e.code === "UNIMPLEMENTED") throw new StratusError("Finding records by time needs Stratus v1.14.0 or newer", e.code);
+    if (e instanceof StratusError && e.code === "OUT_OF_RANGE") throw new StratusError("The next records were deleted since the search; search again", e.code);
+    throw e;
+  }
+}
+
+/** The ID of the first record written at or after `start`; when there is none, the ID the next record will get. */
+export async function firstIdSince(c: Connection, topic: string, start: Date): Promise<number> {
+  // Read before the search, so a record written in between is not skipped.
+  const info = await getInfo(c, topic);
+  const { records } = await findByTime(c, topic, start, undefined);
+  return records[0]?.id ?? info.range.end + 1;
 }
 
 export function addRecord(c: Connection, topic: string, dedupKey: string, data: Buffer): Promise<AddResult> {

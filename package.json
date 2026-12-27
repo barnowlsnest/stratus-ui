@@ -20,7 +20,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
-    "ts-stratus": "github:barnowlsnest/ts-stratus#d5e38857e77b26f76b61c9ad4b2c6fb0bfbc7202"
+    "ts-stratus": "github:barnowlsnest/ts-stratus#63aafcdb7aef55b733e5725a504b72ab5e45971c"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

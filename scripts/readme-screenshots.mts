@@ -61,6 +61,13 @@ await page.getByRole("dialog").locator("pre").waitFor();
 await shot(page, "record-detail");
 await page.getByRole("dialog").getByRole("button", { name: "CLOSE", exact: true }).click();
 
+// Records found by the time they were written
+await page.getByRole("tab", { name: "TIME" }).click();
+await page.getByLabel("START TIME").fill("1h");
+await page.getByRole("button", { name: "FIND" }).click();
+await page.getByRole("button", { name: /order\.shipped/ }).last().waitFor();
+await shot(page, "find-by-time");
+
 // Live tail, with records arriving while it follows
 await page.getByRole("tab", { name: "LIVE" }).click();
 await page.getByLabel("START ID").fill("20");

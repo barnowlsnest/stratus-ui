@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { dateMs } from "../src/lib/client/bytes";
 import { STRATUS_ADDRESS } from "./env";
 
 test.describe.configure({ mode: "serial" });
@@ -93,6 +94,71 @@ test("follows the stream live", async ({ page }) => {
   await expect(page.getByText("tail ended")).toBeVisible();
 });
 
+test("jumps to the records written since a time", async ({ page }) => {
+  await openConnection(page);
+  const [before, after] = [`before ${Date.now()}`, `after ${Date.now()}`];
+  const row = (payload: string) => page.getByRole("button", { name: new RegExp(payload) });
+  await appendThroughDialog(page, before);
+  await page.waitForTimeout(5);
+  const time = dateMs(new Date());
+  await appendThroughDialog(page, after);
+
+  await page.getByRole("tab", { name: "TIME" }).click();
+  await page.getByLabel("START TIME").fill(time);
+  await page.getByRole("button", { name: "FIND" }).click();
+  await expect(row(after)).toBeVisible();
+  await expect(row(before)).toBeHidden();
+  await row(after).click();
+  await expect(page.getByRole("dialog")).toContainText(`written ${time.slice(0, 10)}`);
+  await page.getByRole("dialog").getByRole("button", { name: "CLOSE", exact: true }).last().click();
+
+  // An end before the record leaves it out.
+  await page.getByLabel("END TIME").fill(time);
+  await page.getByLabel("END TIME").press("Enter");
+  await expect(page.getByText("no records written from")).toBeVisible();
+  await expect(row(after)).toBeHidden();
+
+  // The live tail starts at the same record.
+  await page.getByRole("tab", { name: "LIVE" }).click();
+  await page.getByLabel("START TIME").fill(time);
+  await page.getByLabel("MAX RECORDS").fill("1");
+  await page.getByLabel("TIMEOUT").fill("5s");
+  await page.getByRole("button", { name: "FOLLOW" }).click();
+  await expect(row(after)).toBeVisible();
+  await expect(page.getByText("tail ended")).toBeVisible();
+});
+
+test("says so when nothing was written since a time, or the time is unreadable", async ({ page }) => {
+  await openConnection(page);
+  await page.getByRole("tab", { name: "TIME" }).click();
+  await page.getByLabel("START TIME").fill(dateMs(new Date(Date.now() + 3_600_000)));
+  await page.getByRole("button", { name: "FIND" }).click();
+  await expect(page.getByText("no records written since")).toBeVisible();
+
+  await page.getByLabel("START TIME").fill("yesterday");
+  await page.getByRole("button", { name: "FIND" }).click();
+  await expect(page.locator("main").getByRole("alert")).toContainText("Enter a time as");
+});
+
+test("loads the next page of a search by time", async ({ page }) => {
+  await openConnection(page);
+  const time = dateMs(new Date());
+  // Two records that do not fit in one page of 32000 bytes.
+  const [one, two] = [`one ${Date.now()}`, `two ${Date.now()}`];
+  await appendThroughDialog(page, one.padEnd(20_000, "."));
+  await appendThroughDialog(page, two.padEnd(20_000, "."));
+
+  await page.getByRole("tab", { name: "TIME" }).click();
+  await page.getByLabel("START TIME").fill(time);
+  await page.getByRole("button", { name: "FIND" }).click();
+  await expect(page.getByRole("button", { name: new RegExp(one) })).toBeVisible();
+  await expect(page.getByRole("button", { name: new RegExp(two) })).toBeHidden();
+  await page.getByRole("button", { name: "LOAD MORE" }).click();
+  await expect(page.getByRole("button", { name: new RegExp(two) })).toBeVisible();
+  await expect(page.getByRole("button", { name: new RegExp(one) })).toBeVisible();
+  await expect(page.getByRole("button", { name: "LOAD MORE" })).toBeHidden();
+});
+
 test("appends to a topic and shows only that topic", async ({ page }) => {
   await openConnection(page);
   // New every run: this is about a topic that does not exist yet.
@@ -116,6 +182,12 @@ test("appends to a topic and shows only that topic", async ({ page }) => {
   await row(inTopic).click();
   await expect(page.getByRole("dialog")).toContainText(topic);
   await page.getByRole("dialog").getByRole("button", { name: "CLOSE", exact: true }).last().click();
+
+  await page.getByRole("tab", { name: "TIME" }).click();
+  await page.getByLabel("START TIME").fill("1h");
+  await page.getByRole("button", { name: "FIND" }).click();
+  await expect(row(inTopic)).toBeVisible();
+  await expect(row(inDefault)).toBeHidden();
 
   await page.getByRole("tab", { name: "LIVE" }).click();
   await page.getByLabel("MAX RECORDS").fill("1");
