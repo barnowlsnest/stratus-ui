@@ -1,6 +1,7 @@
 import "server-only";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
+import { topicProblem } from "@/lib/topic";
 import type { ApiError } from "@/lib/types";
 import { ACTIVE_COOKIE, getConnection, resolveConnection, type Connection } from "./connections";
 import { StratusError } from "./stratus";
@@ -18,8 +19,19 @@ export async function connectionFor(req: NextRequest): Promise<Connection> {
   return conn;
 }
 
+/** The stream a request is for: `?topic=<name>`, exactly as given, or the default stream. */
+export function topicFor(req: NextRequest): string {
+  const topic = req.nextUrl.searchParams.get("topic") ?? "";
+  const problem = topicProblem(topic);
+  if (problem) throw new StratusError(problem, "INVALID_TOPIC");
+  return topic;
+}
+
+/** The HTTP status of errors that are not simply a failed call to Stratus. NOT_FOUND is a topic nothing was appended to yet. */
+const STATUS: Record<string, number> = { NO_CONNECTION: 409, NO_SUCH_CONNECTION: 404, NOT_FOUND: 404, INVALID_TOPIC: 400 };
+
 export function fail(e: unknown, status = 502): NextResponse<ApiError> {
-  if (e instanceof StratusError) return NextResponse.json({ error: e.message, code: e.code }, { status: e.code === "NO_CONNECTION" ? 409 : e.code === "NO_SUCH_CONNECTION" ? 404 : status });
+  if (e instanceof StratusError) return NextResponse.json({ error: e.message, code: e.code }, { status: STATUS[e.code] ?? status });
   return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
 }
 

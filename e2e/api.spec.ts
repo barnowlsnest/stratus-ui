@@ -165,6 +165,71 @@ test.describe("stream", () => {
   });
 });
 
+test.describe("topics", () => {
+  // Fixed, so repeated runs against one server do not use up its max_topics (default 64).
+  const TOPIC = "e2e/api ✓";
+  const url = (path: string, topic: string, query = "") => `/api/${path}?conn=${conn}&topic=${encodeURIComponent(topic)}${query}`;
+
+  async function appendTo(request: APIRequestContext, topic: string, payload: string, key = dedupKey()) {
+    const res = await request.post(url("ops", topic), { data: { op: "append", dedupKey: key, data: b64(payload) } });
+    expect(res.status()).toBe(200);
+    return (await res.json()) as { added: { start: number; end: number }; stream: { start: number; end: number } };
+  }
+
+  test("a topic is a stream of its own", async ({ request }) => {
+    const key = dedupKey();
+    const main = await append(request, "in the default stream", key);
+    // The same dedup key is accepted: each topic has its own.
+    const { added, stream } = await appendTo(request, TOPIC, "in the topic", key);
+
+    const read = await request.get(url("records", TOPIC, `&start=${added.start}&end=${added.end}`));
+    expect((await read.json()).records).toEqual([{ id: added.start, data: b64("in the topic") }]);
+    expect((await (await request.get(url("info", TOPIC))).json()).range).toEqual(stream);
+    // The default stream did not move.
+    expect((await (await request.get(`/api/info?conn=${conn}`)).json()).range).toEqual(main.stream);
+  });
+
+  test("tail follows only its topic", async ({ request }) => {
+    const { added } = await appendTo(request, TOPIC, "topic-0");
+    await append(request, "not in the topic");
+    await appendTo(request, TOPIC, "topic-1");
+
+    const events = parseEvents(await (await request.get(url("tail", TOPIC, `&start=${added.start}&max=2&timeout=5`))).text());
+    expect(events.map((e) => e.event)).toEqual(["records", "records", "end"]);
+    expect(events.slice(0, 2).map((e) => e.data[0].data)).toEqual(["topic-0", "topic-1"].map(b64));
+  });
+
+  test("delete and reconcile change only their topic", async ({ request }) => {
+    const main = await append(request, "stays");
+    await appendTo(request, TOPIC, "goes");
+    const { added } = await appendTo(request, TOPIC, "kept");
+
+    const deleted = await request.post(url("ops", TOPIC), { data: { op: "delete", endId: String(added.start) } });
+    expect((await deleted.json()).stream).toEqual({ start: added.start, end: added.start });
+    const reconciled = await request.post(url("ops", TOPIC), { data: { op: "reconcile" } });
+    expect((await reconciled.json()).range.end).toBe(added.start);
+    expect((await (await request.get(`/api/info?conn=${conn}`)).json()).range).toEqual(main.stream);
+  });
+
+  test("a topic that does not exist is NOT_FOUND, and reading does not create it", async ({ request }) => {
+    const missing = `missing-${Date.now()}`;
+    for (const path of ["info", "records", "info"]) {
+      const res = await request.get(url(path, missing));
+      expect(res.status(), path).toBe(404);
+      expect((await res.json()).code).toBe("NOT_FOUND");
+    }
+    const [event] = parseEvents(await (await request.get(url("tail", missing, "&start=1&max=1&timeout=1"))).text());
+    expect(event).toMatchObject({ event: "error", data: { code: "NOT_FOUND" } });
+  });
+
+  test("a name over 127 bytes, or a topic in the body, is refused", async ({ request }) => {
+    const long = "✓".repeat(43); // 129 bytes, 43 characters
+    for (const path of ["info", "records", "tail"]) expect((await request.get(url(path, long))).status(), path).toBe(400);
+    expect((await request.post(url("ops", long), { data: { op: "reconcile" } })).status()).toBe(400);
+    expect((await request.post(`/api/ops?conn=${conn}`, { data: { op: "delete", endId: "1", topic: TOPIC } })).status()).toBe(400);
+  });
+});
+
 test.describe("proxy", () => {
   test("refuses other websites", async ({ request }) => {
     const byOrigin = await request.get("/api/connections", { headers: { origin: "https://evil.example" } });

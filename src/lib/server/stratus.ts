@@ -74,8 +74,8 @@ function safe(n: bigint): number {
 const range = (r: Range): StreamRange => ({ start: safe(r.start), end: safe(r.end) });
 export const toRecord = (r: OutputRecord): StreamRecord => ({ id: safe(r.id), data: Buffer.from(r.rawData).toString("base64") });
 
-export function getInfo(c: Connection): Promise<StreamInfo> {
-  return run(async () => toInfo(await clientFor(c).getStreamInfo({ deadlineMs: 5_000 })));
+export function getInfo(c: Connection, topic = ""): Promise<StreamInfo> {
+  return run(async () => toInfo(await clientFor(c).getStreamInfo({ topic, deadlineMs: 5_000 })));
 }
 
 /** Tries a connection that is not saved: a one-off client, closed afterwards, never cached. */
@@ -96,9 +96,9 @@ const toInfo = (info: Awaited<ReturnType<StratusClient["getStreamInfo"]>>): Stre
   disk: safe(info.fsRecords),
 });
 
-export async function readRange(c: Connection, startId: number, endId: number): Promise<StreamRecord[]> {
+export async function readRange(c: Connection, topic: string, startId: number, endId: number): Promise<StreamRecord[]> {
   try {
-    const records = await run(() => clientFor(c).readRange(startId, endId, { deadlineMs: 10_000 }));
+    const records = await run(() => clientFor(c).readRange(startId, endId, { topic, deadlineMs: 10_000 }));
     return records.map(toRecord);
   } catch (e) {
     // An empty stream, or a window outside it, simply has nothing to show.
@@ -108,22 +108,22 @@ export async function readRange(c: Connection, startId: number, endId: number): 
   }
 }
 
-export function addRecord(c: Connection, dedupKey: string, data: Buffer): Promise<AddResult> {
+export function addRecord(c: Connection, topic: string, dedupKey: string, data: Buffer): Promise<AddResult> {
   return run(async () => {
-    const res = await clientFor(c).add([{ dedupKey: BigInt(dedupKey), rawData: data }], { deadlineMs: 10_000 });
+    const res = await clientFor(c).add([{ dedupKey: BigInt(dedupKey), rawData: data }], { topic, deadlineMs: 10_000 });
     return { added: range(res.addedRecords), stream: range(res.streamRecords), duplicates: safe(res.duplicateRecords) };
   });
 }
 
-export function deleteUpTo(c: Connection, endId: string): Promise<DeleteResult> {
+export function deleteUpTo(c: Connection, topic: string, endId: string): Promise<DeleteResult> {
   return run(async () => {
-    const res = await clientFor(c).deleteUpTo(BigInt(endId), { deadlineMs: 10_000 });
+    const res = await clientFor(c).deleteUpTo(BigInt(endId), { topic, deadlineMs: 10_000 });
     return { deleted: range(res.deletedRecords), stream: range(res.streamRecords) };
   });
 }
 
-export function reconcile(c: Connection): Promise<StreamRange> {
-  return run(async () => range(await clientFor(c).reconcileCache({ deadlineMs: 60_000 })));
+export function reconcile(c: Connection, topic: string): Promise<StreamRange> {
+  return run(async () => range(await clientFor(c).reconcileCache({ topic, deadlineMs: 60_000 })));
 }
 
 /** Yields at most `n` records, then returns, which cancels the underlying call. */
@@ -142,7 +142,7 @@ async function* take(source: AsyncGenerator<OutputRecord, void>, n: number): Asy
  * for a max of 1), so ask for one more and stop at the limit here.
  * Breaking out of the loop cancels the underlying call.
  */
-export function openTail(c: Connection, startId: number, maxRecords: number, timeoutSec: number): AsyncGenerator<OutputRecord, void> {
+export function openTail(c: Connection, topic: string, startId: number, maxRecords: number, timeoutSec: number): AsyncGenerator<OutputRecord, void> {
   const serverTimeoutMs = Math.max(1, Math.floor(timeoutSec)) * 1000;
-  return take(clientFor(c).readOffset(startId, maxRecords + 1, { serverTimeoutMs }), maxRecords);
+  return take(clientFor(c).readOffset(startId, maxRecords + 1, { topic, serverTimeoutMs }), maxRecords);
 }
