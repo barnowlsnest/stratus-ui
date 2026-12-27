@@ -27,6 +27,9 @@ const pad = (n: number, w = 2) => String(n).padStart(w, "0");
 export const clock = (d: Date): string => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 export const clockMs = (d: Date): string => `${clock(d)}.${pad(d.getMilliseconds(), 3)}`;
 
+/** With the date, for a time that may not be today's. */
+export const dateMs = (d: Date): string => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clockMs(d)}`;
+
 export function download(name: string, data: BlobPart, type: string): void {
   const url = URL.createObjectURL(new Blob([data], { type }));
   const a = document.createElement("a");

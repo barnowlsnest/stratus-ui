@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isMissingTopic } from "@/lib/client/api";
-import { b64ToBytes, clock, clockMs, download, preview, prettyJson, sizeLabel, toHex, toText } from "@/lib/client/bytes";
+import { b64ToBytes, clock, clockMs, dateMs, download, preview, prettyJson, sizeLabel, toHex, toText } from "@/lib/client/bytes";
 import { topicLabel } from "@/lib/topic";
-import type { StreamRecord } from "@/lib/types";
+import { parseTime, TIME_FORMATS } from "@/lib/time";
+import type { StreamRecord, TimePage } from "@/lib/types";
 import { AppendForm, DeleteForm, ReconcileForm } from "@/components/op-forms";
 import { useStratus } from "@/components/stratus-provider";
 import { Button } from "@/components/ui/button";
@@ -23,14 +24,30 @@ interface Rec {
   id: number;
   bytes: Uint8Array;
   text: string;
-  /** When this browser received the record: the server stores none. */
+  /** When the server wrote the record if `written`, otherwise when this browser received it: only a search by time returns write times. */
   time: Date;
+  written: boolean;
 }
 
-const toRec = (r: StreamRecord, time: Date): Rec => {
+const toRec = (r: StreamRecord, time: Date, written = false): Rec => {
   const bytes = b64ToBytes(r.data);
-  return { id: r.id, bytes, text: toText(bytes), time };
+  return { id: r.id, bytes, text: toText(bytes), time, written };
 };
+
+const MODES = [
+  { mode: "range", label: "RANGE" },
+  { mode: "time", label: "TIME" },
+  { mode: "tail", label: "LIVE" },
+] as const;
+type Mode = (typeof MODES)[number]["mode"];
+
+/** A search by time with its times fixed, so "1h" means the same on every page. */
+interface TimeQuery {
+  start: Date;
+  end?: Date;
+}
+
+const BAD_TIME = `Enter a time as ${TIME_FORMATS}`;
 
 type Op = "append" | "delete" | "reconcile";
 const OPS: { op: Op; name: string; desc: string; tone: "lime" | "red" | "amber"; text: string; hover: string }[] = [
@@ -51,10 +68,15 @@ function seconds(raw: string): number {
 
 export function RecordsView() {
   const { conn, topic, topicMissing, info, status, syncedAt, autoRefresh, setAutoRefresh } = useStratus();
-  const [mode, setMode] = useState<"range" | "tail">("range");
+  const [mode, setMode] = useState<Mode>("range");
   const [startId, setStartId] = useState("0");
   const [endId, setEndId] = useState("0");
+  const [startTime, setStartTime] = useState("");
+  const [endTime, setEndTime] = useState("");
+  // The search whose records are shown, and the token of its next page.
+  const [found, setFound] = useState<(TimeQuery & { nextToken?: string }) | null>(null);
   const [tailStart, setTailStart] = useState("1");
+  const [tailTime, setTailTime] = useState("");
   const [tailMax, setTailMax] = useState("100");
   const [tailTimeout, setTailTimeout] = useState("30s");
   const [records, setRecords] = useState<Rec[]>([]);
@@ -75,7 +97,7 @@ export function RecordsView() {
   // Inputs the user has typed in keep their value; the others follow the stream.
   const touched = useRef({ start: false, end: false, tail: false });
   const arrivals = useRef<number[]>([]);
-  // Only the latest range request may update the view; older responses are dropped.
+  // Only the latest read, by range or by time, may update the view; older responses are dropped.
   const rangeRequest = useRef(0);
 
   const stopTail = useCallback(() => {
@@ -107,7 +129,44 @@ export function RecordsView() {
     }
   }, [startId, endId, topic]);
 
+  /** Shows the first page of a search or, with a token, adds the next page to it. */
+  const findPage = async ({ start, end }: TimeQuery, token?: string) => {
+    const mine = ++rangeRequest.current;
+    setLoading(true);
+    setError(null);
+    const q = new URLSearchParams({ start: start.toISOString(), topic });
+    if (end) q.set("end", end.toISOString());
+    if (token) q.set("token", token);
+    try {
+      const page = await api<TimePage>(`/api/records/by-time?${q}`);
+      if (mine !== rangeRequest.current) return;
+      const next = page.records.map((r) => toRec(r, new Date(r.writtenAt), true));
+      setRecords((prev) => (token ? [...prev, ...next].slice(-BUFFER) : next));
+      if (!token) setPicked(next[0]?.id ?? null);
+      setFound({ start, end, nextToken: page.nextToken });
+    } catch (e) {
+      if (mine !== rangeRequest.current) return;
+      if (!token) {
+        setRecords([]);
+        setFound(null);
+      }
+      if (!isMissingTopic(e)) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mine === rangeRequest.current) setLoading(false);
+    }
+  };
+
+  const find = () => {
+    const now = new Date();
+    const start = parseTime(startTime, now);
+    const end = endTime.trim() === "" ? undefined : parseTime(endTime, now);
+    if (!start || end === null) return setError(BAD_TIME);
+    void findPage({ start, end });
+  };
+
   const startTail = useCallback(() => {
+    const since = tailTime.trim() === "" ? undefined : parseTime(tailTime, new Date());
+    if (since === null) return setError(BAD_TIME);
     stopTail();
     setError(null);
     setRecords([]);
@@ -115,12 +174,19 @@ export function RecordsView() {
     setPicked(null);
     arrivals.current = [];
     const from = Number(tailStart) > 0 ? tailStart : "1";
-    setNote(`live tail from #${from}`);
-    const es = new EventSource(`/api/tail?start=${encodeURIComponent(from)}&max=${encodeURIComponent(tailMax)}&timeout=${seconds(tailTimeout)}&topic=${encodeURIComponent(topic)}`);
+    setNote(`live tail from ${since ? dateMs(since) : `#${from}`}`);
+    const q = new URLSearchParams({ max: tailMax, timeout: String(seconds(tailTimeout)), topic });
+    if (since) q.set("since", since.toISOString());
+    else q.set("start", from);
+    const es = new EventSource(`/api/tail?${q}`);
     source.current = es;
     setFollowing(true);
     // A queued event from a tail that was replaced or stopped must not touch the current view.
     const live = () => source.current === es;
+    es.addEventListener("start", (ev) => {
+      if (!live()) return;
+      setNote(`live tail from #${(JSON.parse((ev as MessageEvent<string>).data) as { id: number }).id}`);
+    });
     es.addEventListener("records", (ev) => {
       if (!live()) return;
       const at = new Date();
@@ -142,10 +208,11 @@ export function RecordsView() {
       else if (es.readyState === EventSource.CLOSED) setError("lost connection to the Next.js server");
       stopTail();
     });
-  }, [stopTail, tailStart, tailMax, tailTimeout, topic]);
+  }, [stopTail, tailStart, tailTime, tailMax, tailTimeout, topic]);
 
   // A command moves the stream, and the prefilled IDs have not caught up yet: inputs the user has not typed in read the stream's own first and last ID.
   const reloadAfterCommand = () => {
+    if (mode === "time" && found) void findPage({ start: found.start, end: found.end });
     if (mode !== "range") return;
     loadRange({ start: touched.current.start ? startId : "0", end: touched.current.end ? endId : "0" });
   };
@@ -158,6 +225,8 @@ export function RecordsView() {
     stopTail();
     rangeRequest.current++; // a range read still in flight belongs to the previous stream or mode
     setLoading(false);
+    setError(null);
+    setFound(null);
     if (!streamId) return;
     setRecords([]);
     setPicked(null);
@@ -215,6 +284,15 @@ export function RecordsView() {
   ];
 
   const body = sel ? (view === "hex" ? toHex(sel.bytes) : view === "text" ? sel.text : prettyJson(sel.text)) : "";
+  const emptyText = {
+    range: "no records in this stream yet",
+    tail: following ? "waiting for records" : "press FOLLOW to tail the stream",
+    time: !found
+      ? "enter a time and press FIND to see the records written since"
+      : found.end
+        ? `no records written from ${dateMs(found.start)} to ${dateMs(found.end)}`
+        : `no records written since ${dateMs(found.start)}`,
+  }[mode];
   const tabClass = (on: boolean) =>
     `min-h-11 cursor-pointer border px-3 text-sm font-bold ${on ? "border-magenta bg-magenta text-void" : "border-magenta text-text hover:bg-panel"}`;
 
@@ -235,17 +313,17 @@ export function RecordsView() {
               onKeyDown={(e) => {
                 if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
                 e.preventDefault();
-                const next = mode === "range" ? "tail" : "range";
+                const at = MODES.findIndex((m) => m.mode === mode) + (e.key === "ArrowRight" ? 1 : -1);
+                const next = MODES[(at + MODES.length) % MODES.length].mode;
                 setMode(next);
                 e.currentTarget.querySelector<HTMLElement>(`[data-mode="${next}"]`)?.focus();
               }}
             >
-              <button role="tab" data-mode="range" tabIndex={mode === "range" ? 0 : -1} aria-selected={mode === "range"} onClick={() => setMode("range")} className={tabClass(mode === "range")}>
-                RANGE
-              </button>
-              <button role="tab" data-mode="tail" tabIndex={mode === "tail" ? 0 : -1} aria-selected={mode === "tail"} onClick={() => setMode("tail")} className={tabClass(mode === "tail")}>
-                LIVE
-              </button>
+              {MODES.map((m) => (
+                <button key={m.mode} role="tab" data-mode={m.mode} tabIndex={mode === m.mode ? 0 : -1} aria-selected={mode === m.mode} onClick={() => setMode(m.mode)} className={tabClass(mode === m.mode)}>
+                  {m.label}
+                </button>
+              ))}
             </div>
             <span className="text-violet">rx {rx}</span>
             <span aria-hidden className="text-dim">│</span>
@@ -262,6 +340,7 @@ export function RecordsView() {
                 setRecords([]);
                 setPicked(null);
                 setRx(0);
+                setFound(null);
               }}
             >
               CLEAR
@@ -289,13 +368,35 @@ export function RecordsView() {
               </Button>
               <span className="self-center text-xs text-violet">0 = first / last ID</span>
             </>
+          ) : mode === "time" ? (
+            <form
+              className="contents"
+              onSubmit={(e) => {
+                e.preventDefault();
+                find();
+              }}
+            >
+              <Field label="START TIME">
+                <Input value={startTime} placeholder="1h" onChange={(e) => setStartTime(e.target.value)} className="w-[210px]" />
+              </Field>
+              <Field label="END TIME">
+                <Input value={endTime} placeholder="no end" onChange={(e) => setEndTime(e.target.value)} className="w-[210px]" />
+              </Field>
+              <Button tone="magenta" type="submit" disabled={loading}>
+                FIND
+              </Button>
+              <span className="basis-full text-xs text-violet">{TIME_FORMATS}, in your time zone</span>
+            </form>
           ) : (
             <>
               <Field label="START ID">
-                <Input inputMode="numeric" value={tailStart} onChange={(e) => {
+                <Input inputMode="numeric" disabled={tailTime.trim() !== ""} value={tailStart} onChange={(e) => {
                     touched.current.tail = true;
                     setTailStart(e.target.value);
                   }} className="w-[120px]" />
+              </Field>
+              <Field label="OR START TIME">
+                <Input value={tailTime} placeholder="1h, 09:00" title={`${TIME_FORMATS}, in your time zone`} onChange={(e) => setTailTime(e.target.value)} className="w-[180px]" />
               </Field>
               <Field label="MAX RECORDS">
                 <Input inputMode="numeric" value={tailMax} onChange={(e) => setTailMax(e.target.value)} className="w-[120px]" />
@@ -336,7 +437,7 @@ export function RecordsView() {
                 }}
                 className={`flex min-h-11 w-full cursor-pointer flex-wrap items-center gap-3 px-2 py-1 text-left text-[13px] text-text hover:shadow-[inset_0_0_0_1px_var(--color-dim)] ${HOVER} ${r.id === picked ? "bg-panel" : ""}`}
               >
-                {showTime && <span className="text-violet">{clockMs(r.time)}</span>}
+                {showTime && <span className="text-violet">{r.written ? dateMs(r.time) : clockMs(r.time)}</span>}
                 <span className="min-w-14 font-bold text-magenta">#{r.id}</span>
                 <span aria-hidden className="text-cyan">▪</span>
                 <span className={`min-w-0 flex-[1_1_200px] overflow-hidden text-ellipsis [overflow-wrap:anywhere] ${wrap ? "whitespace-normal" : "whitespace-nowrap"}`}>
@@ -348,7 +449,12 @@ export function RecordsView() {
           ))}
         </ul>
         {records.length === 0 && !loading && !error && (
-          <p className="m-0 px-2 text-violet">{topicMissing ? "this topic does not exist yet; append a record to create it" : mode === "range" ? "no records in this stream yet" : "press FOLLOW to tail the stream"}</p>
+          <p className="m-0 px-2 text-violet">{topicMissing ? "this topic does not exist yet; append a record to create it" : emptyText}</p>
+        )}
+        {mode === "time" && found?.nextToken && (
+          <Button className="self-start" disabled={loading} onClick={() => findPage(found, found.nextToken)}>
+            LOAD MORE
+          </Button>
         )}
       </Panel>
 
@@ -404,7 +510,7 @@ export function RecordsView() {
         onClose={() => setFull(false)}
         title={`RECORD #${sel?.id ?? ""}`}
         maxWidth={980}
-        meta={<span className="text-xs text-violet">{sel ? `${topicLabel(topic)} · ${clockMs(sel.time)} · ${sel.bytes.length} bytes` : ""}</span>}
+        meta={<span className="text-xs text-violet">{sel ? `${topicLabel(topic)} · ${sel.written ? `written ${dateMs(sel.time)}` : `received ${clockMs(sel.time)}`} · ${sel.bytes.length} bytes` : ""}</span>}
       >
         <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Payload view">
           {VIEWS.map((v) => (

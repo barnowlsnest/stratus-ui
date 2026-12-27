@@ -80,6 +80,19 @@ test.describe("stream", () => {
     expect(await res.json()).toEqual({ records: [{ id: added.start, data: b64(payload) }], truncated: false });
   });
 
+  test("a range longer than the server returns at once is read in parts", async ({ request }) => {
+    const { maxRange } = await (await request.get(`/api/info?conn=${conn}`)).json();
+    expect(maxRange).toBeGreaterThan(0);
+    const { added } = await append(request, "part-0");
+    const more = Array.from({ length: maxRange }, (_, i) => `part-${i + 1}`);
+    for (let i = 0; i < more.length; i += 16) await Promise.all(more.slice(i, i + 16).map((p) => append(request, p)));
+
+    const res = await request.get(`/api/records?conn=${conn}&start=${added.start}&end=${added.start + maxRange}`);
+    expect(res.status()).toBe(200);
+    const ids = (await res.json()).records.map((r: { id: number }) => r.id);
+    expect(ids).toEqual(Array.from({ length: maxRange + 1 }, (_, i) => added.start + i));
+  });
+
   test("info follows appends", async ({ request }) => {
     const { stream } = await append(request, "info");
     const info = await (await request.get(`/api/info?conn=${conn}`)).json();
@@ -165,6 +178,106 @@ test.describe("stream", () => {
   });
 });
 
+test.describe("time", () => {
+  const byTime = (request: APIRequestContext, query: Record<string, string>) => request.get(`/api/records/by-time?${new URLSearchParams({ conn, ...query })}`);
+  const inAnHour = () => new Date(Date.now() + 3_600_000).toISOString();
+
+  /** A time after everything written so far and before everything written next. */
+  async function moment() {
+    await new Promise((r) => setTimeout(r, 5));
+    const at = new Date().toISOString();
+    await new Promise((r) => setTimeout(r, 5));
+    return at;
+  }
+
+  test("finds the records written from a time, with their write times", async ({ request }) => {
+    await append(request, "before");
+    const start = await moment();
+    const first = (await append(request, "first")).added.start;
+    await append(request, "second");
+
+    const page = await (await byTime(request, { start })).json();
+    expect(page.records.map((r: { data: string }) => r.data)).toEqual(["first", "second"].map(b64));
+    expect(page.records[0].id).toBe(first);
+    expect(page.nextToken).toBeUndefined();
+    const at = Date.parse(page.records[0].writtenAt);
+    expect(at).toBeGreaterThanOrEqual(Date.parse(start));
+    expect(at).toBeLessThanOrEqual(Date.now());
+  });
+
+  test("a record is inside a range that ends at its own write time", async ({ request }) => {
+    const start = await moment();
+    await append(request, "in");
+    await moment();
+    await append(request, "out");
+    const { writtenAt } = (await (await byTime(request, { start })).json()).records[0];
+
+    const page = await (await byTime(request, { start: writtenAt, end: writtenAt })).json();
+    expect(page.records.map((r: { data: string }) => r.data)).toEqual([b64("in")]);
+  });
+
+  test("pages through more than one response holds", async ({ request }) => {
+    const start = await moment();
+    // Over half the server's 32000 bytes for a page, so each record gets its own.
+    const payloads = ["a", "b", "c"].map((c) => c.repeat(20_000));
+    for (const p of payloads) await append(request, p);
+
+    const seen: string[] = [];
+    let token = "";
+    let pages = 0;
+    do {
+      const page = await (await byTime(request, { start, token })).json();
+      seen.push(...page.records.map((r: { data: string }) => r.data));
+      token = page.nextToken ?? "";
+      pages++;
+    } while (token && pages < 10);
+    expect(seen).toEqual(payloads.map(b64));
+    expect(pages).toBe(3);
+  });
+
+  test("a time after the last record finds nothing, without an error", async ({ request }) => {
+    await append(request, "last");
+    const res = await byTime(request, { start: inAnHour() });
+    expect(res.status()).toBe(200);
+    expect(await res.json()).toEqual({ records: [] });
+  });
+
+  test("bad times are refused, and an unknown topic is NOT_FOUND", async ({ request }) => {
+    const start = "2026-01-02T09:00:00Z";
+    const refused: Record<string, string>[] = [{}, { start: "09:00" }, { start: "2026-02-31T09:00:00Z" }, { start, end: "later" }, { start, end: "2026-01-01T09:00:00Z" }];
+    for (const query of refused) {
+      expect((await byTime(request, query)).status(), JSON.stringify(query)).toBe(400);
+    }
+    expect((await byTime(request, { start, topic: `missing-${Date.now()}` })).status()).toBe(404);
+  });
+
+  test("tail starts at the first record written since a time", async ({ request }) => {
+    await append(request, "before");
+    const since = await moment();
+    const { added } = await append(request, "since");
+
+    const res = await request.get(`/api/tail?conn=${conn}&since=${since}&max=1&timeout=5`);
+    const events = parseEvents(await res.text());
+    expect(events.map((e) => e.event)).toEqual(["start", "records", "end"]);
+    expect(events[0].data).toEqual({ id: added.start });
+    expect(events[1].data).toEqual([{ id: added.start, data: b64("since") }]);
+
+    expect((await request.get(`/api/tail?conn=${conn}&since=${since}&start=1`)).status()).toBe(400);
+    expect((await request.get(`/api/tail?conn=${conn}&since=09:00`)).status()).toBe(400);
+  });
+
+  test("tail from a time after the last record waits for the next one", async ({ request }) => {
+    const { added } = await append(request, "last");
+    const tail = request.get(`/api/tail?conn=${conn}&since=${inAnHour()}&max=1&timeout=5`);
+    await new Promise((r) => setTimeout(r, 500));
+    await append(request, "next");
+
+    const events = parseEvents(await (await tail).text());
+    expect(events[0]).toEqual({ event: "start", data: { id: added.start + 1 } });
+    expect(events[1].data).toEqual([{ id: added.start + 1, data: b64("next") }]);
+  });
+});
+
 test.describe("topics", () => {
   // Fixed, so repeated runs against one server do not use up its max_topics (default 64).
   const TOPIC = "e2e/api ✓";
@@ -197,6 +310,31 @@ test.describe("topics", () => {
     const events = parseEvents(await (await request.get(url("tail", TOPIC, `&start=${added.start}&max=2&timeout=5`))).text());
     expect(events.map((e) => e.event)).toEqual(["records", "records", "end"]);
     expect(events.slice(0, 2).map((e) => e.data[0].data)).toEqual(["topic-0", "topic-1"].map(b64));
+  });
+
+  test("a search by time, and a tail from a time, stay in their topic", async ({ request }) => {
+    await appendTo(request, TOPIC, "before");
+    await new Promise((r) => setTimeout(r, 5));
+    const start = new Date().toISOString();
+    await new Promise((r) => setTimeout(r, 5));
+    await append(request, "in the default stream");
+    // Two pages: the token has to work with the topic as well.
+    const payloads = ["a", "b"].map((c) => c.repeat(20_000));
+    const first = (await appendTo(request, TOPIC, payloads[0])).added.start;
+    await appendTo(request, TOPIC, payloads[1]);
+
+    const one = await (await request.get(url("records/by-time", TOPIC, `&start=${start}`))).json();
+    expect(one.records.map((r: { id: number; data: string }) => [r.id, r.data])).toEqual([[first, b64(payloads[0])]]);
+    const token = encodeURIComponent(one.nextToken);
+    const two = await (await request.get(url("records/by-time", TOPIC, `&start=${start}&token=${token}`))).json();
+    expect(two.records.map((r: { data: string }) => r.data)).toEqual([b64(payloads[1])]);
+    expect(two.nextToken).toBeUndefined();
+    // A token belongs to its topic.
+    expect((await request.get(`/api/records/by-time?conn=${conn}&start=${start}&token=${token}`)).ok()).toBe(false);
+
+    const events = parseEvents(await (await request.get(url("tail", TOPIC, `&since=${start}&max=1&timeout=5`))).text());
+    expect(events[0]).toEqual({ event: "start", data: { id: first } });
+    expect(events[1].data).toEqual([{ id: first, data: b64(payloads[0]) }]);
   });
 
   test("delete and reconcile change only their topic", async ({ request }) => {

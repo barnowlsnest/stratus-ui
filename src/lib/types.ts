@@ -27,12 +27,26 @@ export interface StreamInfo {
   range: StreamRange;
   cached: number;
   disk: number;
+  /** The most records the server returns for one range read; 0 when it does not say (before v1.9.1). */
+  maxRange: number;
 }
 
 /** One record; `data` is the raw payload, base64 encoded. */
 export interface StreamRecord {
   id: number;
   data: string;
+}
+
+/** A record found by time. */
+export interface TimedRecord extends StreamRecord {
+  /** The server's time when it wrote the record, as RFC 3339 in UTC, down to the millisecond. */
+  writtenAt: string;
+}
+
+export interface TimePage {
+  records: TimedRecord[];
+  /** Asks for the next page, with the same start, end and topic; absent on the last one. */
+  nextToken?: string;
 }
 
 export interface AddResult {

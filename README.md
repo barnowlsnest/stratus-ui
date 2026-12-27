@@ -1,6 +1,6 @@
 # stratus-ui
 
-Web console for [Stratus](https://github.com/barnowlsnest/stratus) streams: browse records, live tail, append, delete and reconcile, in the default stream or any topic. It talks gRPC to a Stratus server through [`ts-stratus`](https://github.com/barnowlsnest/ts-stratus), from the Next.js server only.
+Web console for [Stratus](https://github.com/barnowlsnest/stratus) streams: browse records, find them by time, live tail, append, delete and reconcile, in the default stream or any topic. It talks gRPC to a Stratus server through [`ts-stratus`](https://github.com/barnowlsnest/ts-stratus), from the Next.js server only.
 
 ![The records page showing a stream of order events, with stream info and commands beside it](docs/screenshots/records.png)
 
@@ -14,7 +14,11 @@ These are captures of the real console against a real Stratus server, with made-
 
 ![A record opened in a dialog, showing an order.shipped event as formatted JSON](docs/screenshots/record-detail.png)
 
-**Watch records arrive.** Live mode follows the stream from any ID and shows the arrival rate.
+**Find records by time.** Enter a start time, and an end time if you want one, to list what was written then.
+
+![The TIME tab listing the records written in the last hour, each with its write time](docs/screenshots/find-by-time.png)
+
+**Watch records arrive.** Live mode follows the stream from any ID or time and shows the arrival rate.
 
 ![Live tail following the stream from record 20, receiving 3 records per second](docs/screenshots/live-tail.png)
 
@@ -42,8 +46,10 @@ Measured against `barnowlsnest/stratus`:
 - **A new topic** is created by the first append to it. Until then the console says it does not exist. A name is at most 127 bytes, a server allows 64 topics by default, and the console cannot remove one. Topics need Stratus v1.11.0 or newer; an older server refuses any topic but works as before without one.
 - **Delete** removes the records before the ID you enter. The record with that ID stays and becomes the first one, so a stream cannot be emptied. The Stratus server behaves this way, and the form says so.
 - **Append** takes records just under 4 MiB on a default server. A dedup key seen within the server's dedup window (default 1m) is refused with `ALREADY_EXISTS` and nothing is written.
-- **Range reads** show at most 500 records. A response over 32 MiB is refused with a message to narrow the range, so records averaging over about 65 KB need a narrower range than the default window.
-- **Live tail** returns exactly MAX RECORDS (up to 100,000) with a timeout of up to 3600s. A batch over 32 MiB stops the tail with a message to lower MAX RECORDS or start later. Closing a tab ends the gRPC call on the next record or at the timeout.
+- **Find by time** (the TIME tab) lists the records written from a start time to an optional end time, both included, with the time the server wrote each one. LOAD MORE gets the next page. Times are typed as in `stratuscli find`: `1h` (that long ago), `09:00`, `2026-01-02`, `2026-01-02 09:00`, with seconds if you like, all in your browser's time zone, or RFC 3339 with its own. A time after the last record finds nothing. It needs Stratus v1.14.0 or newer, and records from before the server stored write times are never found.
+- **Timestamps** are the server's write times in the TIME tab. In RANGE and LIVE they are when your browser received the record, because Stratus returns write times only for a search by time.
+- **Range reads** show at most 500 records, read in parts when the server allows fewer at once (128 by default). A response over 32 MiB is refused with a message to narrow the range, so records averaging over about 65 KB need a narrower range than the default window.
+- **Live tail** starts at an ID, or at the first record written since a time; if there is none yet, at the next record. It returns exactly MAX RECORDS (up to 100,000) with a timeout of up to 3600s. A batch over 32 MiB stops the tail with a message to lower MAX RECORDS or start later. Closing a tab ends the gRPC call on the next record or at the timeout.
 - **Request bodies** are limited to 12 MiB for operations and 64 KiB for connection forms.
 - IDs and counts above 2^53 are refused rather than rounded.
 
