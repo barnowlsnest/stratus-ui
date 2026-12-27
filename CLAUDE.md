@@ -34,14 +34,16 @@ The `e2e` job swaps in `ts-stratus` from its default branch (not the pin) and bu
 - `src/lib/server/stratus.ts`: the only module that talks to `ts-stratus`. Caches one client per connection, converts uint64 to numbers (refusing anything above 2^53), and maps gRPC errors to `StratusError`.
 - `src/lib/server/connections.ts`: saved connections in `.data/connections.json`. All writes go through one in-process queue, so this assumes a single server process.
 - `src/lib/server/body.ts`: bounded JSON body reader. Use it for any new route that reads a body.
-- `src/components/stratus-provider.tsx`: the active connection and stream info. Only the latest reload may change state.
+- `src/components/stratus-provider.tsx`: the active connection, the current topic and stream info. Only the latest reload may change state.
 - `src/lib/types.ts`: types shared by server and browser.
+- `src/lib/topic.ts`: topic name check and URL query, shared by server and browser.
 - `e2e/`: Playwright tests of the API and the browser. They run serially, share one stream, and must not assume it starts empty. `e2e/env.ts` fixes the Stratus address with no override.
 - `scripts/readme-screenshots.mts`: regenerates `docs/screenshots` for the README. Rerun it when a change alters a page they show.
 
 ## Things that are easy to get wrong
 
 - **Connection lookup:** `getConnection` is exact. `resolveConnection` falls back to the first saved server and is only for a missing or stale cookie. A request with no cookie and no `?conn=` uses the first saved server, so a test that writes must pass `?conn=<id>`.
+- **Topics:** a topic is a separate stream, not a field on a record, so there is nothing to filter: every call names one. Routes take it as `?topic=<name>`, untrimmed, and no `topic` means the default stream. `/api/ops` refuses a `topic` in the body, because ignoring it would run a delete on the default stream. An unknown topic is `NOT_FOUND` (404; an `error` event from `tail`), which the provider treats as online with `topicMissing`. Topics cannot be listed or removed and a server caps them (64 by default), so tests reuse fixed names where they can.
 - **Stratus behavior:** `Delete` keeps the record at `end_id`. An `Add` whose records are all duplicates fails with `ALREADY_EXISTS` (502 from `/api/ops`), and the console sends one record per append, so `duplicates` in a successful append is always 0. `ReadOffset` stops one record short when it catches up with the tail and sends nothing for a max of 1, so `openTail` asks for one more and stops at the limit.
 - **Tail errors:** `EventSource` cannot read a failed response, so errors before the stream starts go out as an SSE `error` event when the client accepts `text/event-stream`, and as JSON otherwise.
 - **Proxy body limit:** proxy buffers bodies and cuts them at `experimental.proxyClientMaxBodySize`. Keep it above the 12 MiB limit in `/api/ops`, or that route cannot answer 413.
@@ -52,7 +54,7 @@ The `e2e` job swaps in `ts-stratus` from its default branch (not the pin) and bu
 Never write to a real server to test. Start a throwaway one and name it explicitly with `?conn=<id>`:
 
 ```bash
-docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.9.1   # or any release tag
+docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.14.0   # or any release tag
 docker run -d --rm --name stratus-scratch -e WAL_DIR=/usr/wal -e HOST=0.0.0.0 \
   -p 127.0.0.1:8001:8000 stratus-e2e
 ```

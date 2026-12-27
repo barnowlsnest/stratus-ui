@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "@/lib/client/api";
+import { api, isMissingTopic } from "@/lib/client/api";
 import { b64ToBytes, clock, clockMs, download, preview, prettyJson, sizeLabel, toHex, toText } from "@/lib/client/bytes";
+import { topicLabel } from "@/lib/topic";
 import type { StreamRecord } from "@/lib/types";
 import { AppendForm, DeleteForm, ReconcileForm } from "@/components/op-forms";
 import { useStratus } from "@/components/stratus-provider";
@@ -49,7 +50,7 @@ function seconds(raw: string): number {
 }
 
 export function RecordsView() {
-  const { conn, info, status, syncedAt, autoRefresh, setAutoRefresh } = useStratus();
+  const { conn, topic, topicMissing, info, status, syncedAt, autoRefresh, setAutoRefresh } = useStratus();
   const [mode, setMode] = useState<"range" | "tail">("range");
   const [startId, setStartId] = useState("0");
   const [endId, setEndId] = useState("0");
@@ -89,7 +90,7 @@ export function RecordsView() {
     setError(null);
     try {
       const res = await api<{ records: StreamRecord[]; truncated: boolean }>(
-        `/api/records?start=${encodeURIComponent(override?.start ?? startId)}&end=${encodeURIComponent(override?.end ?? endId)}`,
+        `/api/records?start=${encodeURIComponent(override?.start ?? startId)}&end=${encodeURIComponent(override?.end ?? endId)}&topic=${encodeURIComponent(topic)}`,
       );
       if (mine !== rangeRequest.current) return;
       const at = new Date();
@@ -97,11 +98,14 @@ export function RecordsView() {
       setNote(res.truncated ? "showing 500 records, narrow the range to see others" : null);
       setPicked((p) => (res.records.some((r) => r.id === p) ? p : (res.records.at(-1)?.id ?? null)));
     } catch (e) {
-      if (mine === rangeRequest.current) setError(e instanceof Error ? e.message : String(e));
+      if (mine !== rangeRequest.current) return;
+      // Not a failure: the empty list says the topic does not exist yet.
+      if (isMissingTopic(e)) setRecords([]);
+      else setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (mine === rangeRequest.current) setLoading(false);
     }
-  }, [startId, endId]);
+  }, [startId, endId, topic]);
 
   const startTail = useCallback(() => {
     stopTail();
@@ -112,7 +116,7 @@ export function RecordsView() {
     arrivals.current = [];
     const from = Number(tailStart) > 0 ? tailStart : "1";
     setNote(`live tail from #${from}`);
-    const es = new EventSource(`/api/tail?start=${encodeURIComponent(from)}&max=${encodeURIComponent(tailMax)}&timeout=${seconds(tailTimeout)}`);
+    const es = new EventSource(`/api/tail?start=${encodeURIComponent(from)}&max=${encodeURIComponent(tailMax)}&timeout=${seconds(tailTimeout)}&topic=${encodeURIComponent(topic)}`);
     source.current = es;
     setFollowing(true);
     // A queued event from a tail that was replaced or stopped must not touch the current view.
@@ -138,7 +142,7 @@ export function RecordsView() {
       else if (es.readyState === EventSource.CLOSED) setError("lost connection to the Next.js server");
       stopTail();
     });
-  }, [stopTail, tailStart, tailMax, tailTimeout]);
+  }, [stopTail, tailStart, tailMax, tailTimeout, topic]);
 
   // A command moves the stream, and the prefilled IDs have not caught up yet: inputs the user has not typed in read the stream's own first and last ID.
   const reloadAfterCommand = () => {
@@ -146,34 +150,35 @@ export function RecordsView() {
     loadRange({ start: touched.current.start ? startId : "0", end: touched.current.end ? endId : "0" });
   };
 
-  // Range mode shows the stream as soon as a server is selected; changing server starts over.
-  const connId = conn?.id;
+  // Range mode shows the stream as soon as a server is selected; changing server or topic starts over.
+  // Server IDs have no spaces, so this is unique for a server and a topic.
+  const streamId = conn ? `${conn.id} ${topic}` : undefined;
   const loadedFor = useRef<string | undefined>(undefined);
   useEffect(() => {
     stopTail();
-    rangeRequest.current++; // a range read still in flight belongs to the previous server or mode
+    rangeRequest.current++; // a range read still in flight belongs to the previous stream or mode
     setLoading(false);
-    if (!connId) return;
+    if (!streamId) return;
     setRecords([]);
     setPicked(null);
     setRx(0);
     setNote(null);
-    // The inputs still hold the previous server's IDs until the reset effect below runs, so a new server reads its own default window.
-    const switched = loadedFor.current !== connId;
-    loadedFor.current = connId;
+    // The inputs still hold the previous stream's IDs until the reset effect below runs, so a new stream reads its own default window.
+    const switched = loadedFor.current !== streamId;
+    loadedFor.current = streamId;
     if (mode === "range") loadRange(switched ? { start: "0", end: "0" } : undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload on server or mode change only, not on every keystroke
-  }, [connId, mode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload on stream or mode change only, not on every keystroke
+  }, [streamId, mode]);
 
   useEffect(() => stopTail, [stopTail]);
 
-  // A new server starts with untouched inputs.
+  // A new stream starts with untouched inputs.
   useEffect(() => {
     touched.current = { start: false, end: false, tail: false };
     setStartId("0");
     setEndId("0");
     setTailStart("1");
-  }, [connId]);
+  }, [streamId]);
 
   // Prefill the ID inputs from the stream's real first and last ID.
   useEffect(() => {
@@ -200,6 +205,7 @@ export function RecordsView() {
   const age = syncedAt ? Math.max(0, Math.round((now - syncedAt) / 1000)) : null;
 
   const infoRows: [string, string][] = [
+    ["TOPIC", topicLabel(topic)],
     ["RANGE", info ? `#${info.range.start} → #${info.range.end}` : "—"],
     ["HELD", String(records.length)],
     ["CACHE", info ? String(info.cached) : "—"],
@@ -342,7 +348,7 @@ export function RecordsView() {
           ))}
         </ul>
         {records.length === 0 && !loading && !error && (
-          <p className="m-0 px-2 text-violet">{mode === "range" ? "no records in this stream yet" : "press FOLLOW to tail the stream"}</p>
+          <p className="m-0 px-2 text-violet">{topicMissing ? "this topic does not exist yet; append a record to create it" : mode === "range" ? "no records in this stream yet" : "press FOLLOW to tail the stream"}</p>
         )}
       </Panel>
 
@@ -360,7 +366,7 @@ export function RecordsView() {
           {infoRows.map(([label, value]) => (
             <div key={label} className="flex min-h-7 items-center gap-4">
               <span className="w-[72px] text-violet">{label}</span>
-              <span className="font-bold">{value}</span>
+              <span className="min-w-0 font-bold [overflow-wrap:anywhere]">{value}</span>
             </div>
           ))}
           <div className="flex min-h-7 items-center gap-4">
@@ -398,7 +404,7 @@ export function RecordsView() {
         onClose={() => setFull(false)}
         title={`RECORD #${sel?.id ?? ""}`}
         maxWidth={980}
-        meta={<span className="text-xs text-violet">{sel ? `${clockMs(sel.time)} · ${sel.bytes.length} bytes` : ""}</span>}
+        meta={<span className="text-xs text-violet">{sel ? `${topicLabel(topic)} · ${clockMs(sel.time)} · ${sel.bytes.length} bytes` : ""}</span>}
       >
         <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Payload view">
           {VIEWS.map((v) => (

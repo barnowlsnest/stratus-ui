@@ -3,6 +3,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { post } from "@/lib/client/api";
 import { bytesToB64 } from "@/lib/client/bytes";
+import { topicLabel, topicQuery } from "@/lib/topic";
 import type { AddResult, DeleteResult, StreamRange } from "@/lib/types";
 import { useStratus } from "@/components/stratus-provider";
 import { Button, type Tone } from "@/components/ui/button";
@@ -65,14 +66,24 @@ function useCommand<T>(run: () => Promise<T>, onDone?: () => void) {
   return { busy, error, result, exec };
 }
 
+/** Which stream a command acts on, as part of a sentence. */
+const Target = ({ topic }: { topic: string }) => (
+  <strong className="text-cyan [overflow-wrap:anywhere]">{topic === "" ? "the default stream" : `topic ${topic}`}</strong>
+);
+
 export function AppendForm({ onDone, onCancel, dialog }: FormProps) {
+  const { topic: current } = useStratus();
+  // Follows the current topic until the user types another.
+  const [typed, setTyped] = useState<string | null>(null);
+  const topic = typed ?? current;
   const [key, setKey] = useState("");
   const [text, setText] = useState("");
   const [file, setFile] = useState<{ name: string; bytes: Uint8Array } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const cmd = useCommand<AddResult>(() => {
+  const cmd = useCommand<AddResult & { topic: string }>(async () => {
     const bytes = file ? file.bytes : new TextEncoder().encode(text);
-    return post<AddResult>("/api/ops", { op: "append", dedupKey: key, data: bytesToB64(bytes) });
+    const added = await post<AddResult>(`/api/ops${topicQuery(topic)}`, { op: "append", dedupKey: key, data: bytesToB64(bytes) });
+    return { ...added, topic };
   }, onDone);
 
   return (
@@ -80,6 +91,9 @@ export function AppendForm({ onDone, onCancel, dialog }: FormProps) {
       <Desc>
         Push a record onto the stream. A dedup key seen within the server&apos;s dedup window (default 1m) is refused with ALREADY_EXISTS and nothing is written.
       </Desc>
+      <Field label="TOPIC" hint="empty is the default stream; a new name creates a topic, which the console cannot remove">
+        <Input autoComplete="off" spellCheck={false} placeholder="default stream" value={topic} onChange={(e) => setTyped(e.target.value)} className="max-w-60" />
+      </Field>
       <Field label="DEDUP KEY" hint="non-zero number, required">
         <Input inputMode="numeric" placeholder="1" value={key} onChange={(e) => setKey(e.target.value)} className="max-w-60" />
       </Field>
@@ -109,7 +123,7 @@ export function AppendForm({ onDone, onCancel, dialog }: FormProps) {
       />
       {cmd.result && (
         <Result ok>
-          added {range(cmd.result.added)} · stream {range(cmd.result.stream)} · {cmd.result.duplicates} duplicates
+          added {range(cmd.result.added)} · stream {range(cmd.result.stream)} · {cmd.result.duplicates} duplicates · {topicLabel(cmd.result.topic)}
         </Result>
       )}
       {cmd.error && <Result ok={false}>{cmd.error}</Result>}
@@ -125,14 +139,22 @@ export function AppendForm({ onDone, onCancel, dialog }: FormProps) {
   );
 }
 
-export function DeleteForm({ onDone, onCancel, dialog }: FormProps) {
-  const { info } = useStratus();
+/** Starts over when the topic changes: an ID or a result from one topic means nothing in another. */
+export function DeleteForm(props: FormProps) {
+  const { topic } = useStratus();
+  return <DeleteTopicForm key={topic} {...props} />;
+}
+
+function DeleteTopicForm({ onDone, onCancel, dialog }: FormProps) {
+  const { info, topic } = useStratus();
   const [id, setId] = useState("");
-  const cmd = useCommand<DeleteResult>(() => post<DeleteResult>("/api/ops", { op: "delete", endId: id }), onDone);
+  const cmd = useCommand<DeleteResult>(() => post<DeleteResult>(`/api/ops${topicQuery(topic)}`, { op: "delete", endId: id }), onDone);
 
   return (
     <>
-      <Desc>Delete every record before an ID. The record with that ID stays and becomes the first one. This cannot be undone.</Desc>
+      <Desc>
+        Delete every record before an ID in <Target topic={topic} />. The record with that ID stays and becomes the first one. This cannot be undone.
+      </Desc>
       <Field label="DELETE BEFORE ID">
         <Input inputMode="numeric" placeholder="1000" value={id} onChange={(e) => setId(e.target.value)} className="max-w-52" />
       </Field>
@@ -154,14 +176,21 @@ export function DeleteForm({ onDone, onCancel, dialog }: FormProps) {
   );
 }
 
-export function ReconcileForm({ onDone, onCancel, dialog }: FormProps) {
-  const { info, syncedAt } = useStratus();
-  const cmd = useCommand<{ range: StreamRange }>(() => post("/api/ops", { op: "reconcile" }), onDone);
+export function ReconcileForm(props: FormProps) {
+  const { topic } = useStratus();
+  return <ReconcileTopicForm key={topic} {...props} />;
+}
+
+function ReconcileTopicForm({ onDone, onCancel, dialog }: FormProps) {
+  const { info, syncedAt, topic } = useStratus();
+  const cmd = useCommand<{ range: StreamRange }>(() => post(`/api/ops${topicQuery(topic)}`, { op: "reconcile" }), onDone);
   const tone: Tone = dialog ? "amber" : "cyan";
 
   return (
     <>
-      <Desc>Rebuild the in-memory cache from the WAL. Useful after a delete, or when cold reads have churned the cache.</Desc>
+      <Desc>
+        Rebuild the in-memory cache of <Target topic={topic} /> from the WAL. Useful after a delete, or when cold reads have churned the cache.
+      </Desc>
       {info && (
         <div className="bg-panel px-3 py-2 text-[13px]">
           cache {info.cached} · disk {info.disk}

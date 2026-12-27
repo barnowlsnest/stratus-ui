@@ -1,6 +1,6 @@
 # stratus-ui
 
-Web console for [Stratus](https://github.com/barnowlsnest/stratus) streams: browse records, live tail, append, delete and reconcile. It talks gRPC to a Stratus server through [`ts-stratus`](https://github.com/barnowlsnest/ts-stratus), from the Next.js server only.
+Web console for [Stratus](https://github.com/barnowlsnest/stratus) streams: browse records, live tail, append, delete and reconcile, in the default stream or any topic. It talks gRPC to a Stratus server through [`ts-stratus`](https://github.com/barnowlsnest/ts-stratus), from the Next.js server only.
 
 ![The records page showing a stream of order events, with stream info and commands beside it](docs/screenshots/records.png)
 
@@ -38,6 +38,8 @@ These are captures of the real console against a real Stratus server, with made-
 
 Measured against `barnowlsnest/stratus`:
 
+- **Topics** are separate streams on one server, each with its own records, IDs (from 1) and dedup keys. The TOPIC box in the header picks the one that every page reads and changes; empty is the default stream. The choice is kept per server for the browser tab. Stratus cannot list topics, so you type the name, and it is used exactly as typed, spaces included.
+- **A new topic** is created by the first append to it. Until then the console says it does not exist. A name is at most 127 bytes, a server allows 64 topics by default, and the console cannot remove one. Topics need Stratus v1.11.0 or newer; an older server refuses any topic but works as before without one.
 - **Delete** removes the records before the ID you enter. The record with that ID stays and becomes the first one, so a stream cannot be emptied. The Stratus server behaves this way, and the form says so.
 - **Append** takes records just under 4 MiB on a default server. A dedup key seen within the server's dedup window (default 1m) is refused with `ALREADY_EXISTS` and nothing is written.
 - **Range reads** show at most 500 records. A response over 32 MiB is refused with a message to narrow the range, so records averaging over about 65 KB need a narrower range than the default window.
@@ -63,7 +65,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the typecheck, the build, a Doc
 The tests drive the production build through its API and a real browser, against a real Stratus. They write and delete records, so they only ever talk to `127.0.0.1:8001`, a throwaway server you start first:
 
 ```bash
-docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.9.1   # or any release tag
+docker build -t stratus-e2e -f app.Dockerfile https://github.com/barnowlsnest/stratus.git#v1.14.0   # or any release tag
 docker run -d --rm --name stratus-scratch -e WAL_DIR=/usr/wal -e HOST=0.0.0.0 \
   -p 127.0.0.1:8001:8000 stratus-e2e
 

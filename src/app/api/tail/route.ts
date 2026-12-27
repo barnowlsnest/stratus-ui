@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { connectionFor, fail, parseId } from "@/lib/server/api";
+import { connectionFor, fail, parseId, topicFor } from "@/lib/server/api";
 import { openTail, StratusError, toError, toRecord } from "@/lib/server/stratus";
 
 export const dynamic = "force-dynamic";
@@ -33,7 +33,7 @@ export async function GET(req: NextRequest) {
   // Creating the client reads any CA file, so it can throw as well as the connection lookup.
   let records: ReturnType<typeof openTail>;
   try {
-    records = openTail(await connectionFor(req), start || 1, max || 100, timeout || 30);
+    records = openTail(await connectionFor(req), topicFor(req), start || 1, max || 100, timeout || 30);
   } catch (e) {
     const err = toError(e);
     return wantsEvents(req) ? sseError(err.message, err.code) : fail(err);

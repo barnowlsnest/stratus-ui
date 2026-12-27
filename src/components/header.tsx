@@ -2,8 +2,12 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useEffect, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/field";
 import { Logo } from "@/components/ui/logo";
 import { useStratus, type Status } from "@/components/stratus-provider";
+import { topicProblem } from "@/lib/topic";
 
 const NAV = [
   { href: "/connections", label: "CONNECTIONS" },
@@ -17,6 +21,42 @@ const STATUS: Record<Status, { text: string; tone: string }> = {
   offline: { text: "▷ OFFLINE", tone: "text-red" },
   none: { text: "▷ NOT CONNECTED", tone: "text-violet" },
 };
+
+/** Chooses the topic every page works on. Stratus cannot list topics, so the name is typed. */
+function TopicPicker() {
+  const { conn, topic, topicMissing, selectTopic } = useStratus();
+  const [draft, setDraft] = useState(topic);
+  useEffect(() => setDraft(topic), [conn?.id, topic]);
+  const problem = topicProblem(draft);
+
+  return (
+    <form
+      aria-label="Topic"
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!problem) selectTopic(draft);
+      }}
+    >
+      <span aria-hidden className="text-xs font-bold text-cyan">
+        TOPIC
+      </span>
+      <div className="w-44">
+        <Input aria-label="Current topic" autoComplete="off" spellCheck={false} placeholder="default stream" value={draft} onChange={(e) => setDraft(e.target.value)} />
+      </div>
+      <Button type="submit" small disabled={draft === topic || !!problem}>
+        SWITCH
+      </Button>
+      {problem ? (
+        <span role="alert" className="text-xs text-red">
+          {problem}
+        </span>
+      ) : (
+        topicMissing && <span className="text-xs text-amber">does not exist yet</span>
+      )}
+    </form>
+  );
+}
 
 export function Header() {
   const path = usePathname();
@@ -52,6 +92,7 @@ export function Header() {
               {conn.name} · {conn.address}
             </span>
           )}
+          {conn && <TopicPicker />}
         </>
       )}
       <Logo />
