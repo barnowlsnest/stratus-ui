@@ -38,3 +38,11 @@ export function parseTime(raw: string, now: Date): Date | null {
   if (!isDay(year, month, day) || hour > 23 || minute > 59 || second > 59) return null;
   return new Date(year, month - 1, day, hour, minute, second, Number((m[7] ?? "").padEnd(3, "0")));
 }
+
+/** "30s", "5m", "1h", "500ms" or, as seconds, "30" in milliseconds; null when it is none of them. */
+export function parseDuration(raw: string): number | null {
+  const m = /^(\d+)\s*(ms|s|m|h)?$/i.exec(raw.trim());
+  if (!m) return null;
+  const ms = Number(m[1]) * { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 }[(m[2] ?? "s").toLowerCase() as "ms" | "s" | "m" | "h"];
+  return Number.isSafeInteger(ms) ? ms : null;
+}

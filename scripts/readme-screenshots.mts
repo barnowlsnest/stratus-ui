@@ -2,7 +2,6 @@
 // It writes to the stream, so it uses only the connection seeded with the throwaway server.
 import { mkdir } from "node:fs/promises";
 import { chromium, type Page } from "@playwright/test";
-import { createStratusClient } from "ts-stratus";
 
 const BASE_URL = "http://127.0.0.1:3100";
 const STRATUS_ADDRESS = "127.0.0.1:8001";
@@ -97,21 +96,24 @@ await page.getByRole("button", { name: "DELETE RECORDS" }).click();
 await page.getByText("stream now #10").waitFor();
 await shot(page, "delete");
 
-// Consumer groups at different positions, one of them with a consumer reading
+// Consumer groups at different positions, one of them read by the console itself
 await page.goto("/groups");
 for (const group of ["billing", "shipping"]) {
   const res = await page.request.post(`/api/ops?conn=${conn}`, { data: { op: "group-create", group, startId: "" } });
   if (!res.ok()) throw new Error(`creating ${group} failed: ${await res.text()}`);
 }
-const consumer = createStratusClient({ address: STRATUS_ADDRESS, token: "" });
-const reading = consumer.readGroup("shipping", { maxUnacked: 4, ackTimeoutMs: 60_000, deadlineMs: 60_000 });
-const first = await reading.next();
-if (first.done) throw new Error("the shipping group got no records");
-await consumer.ackGroup("shipping", first.value.map((r) => r.id));
-await page.getByRole("row", { name: /shipping/ }).getByRole("cell", { name: "#13", exact: true }).waitFor();
+await page.getByRole("button", { name: "JOIN shipping" }).click();
+await page.getByLabel("MAX UNACKED").fill("4");
+await page.getByLabel("ACK TIMEOUT").fill("1m");
+await page.getByRole("button", { name: "JOIN GROUP" }).click();
+await page.getByRole("button", { name: "ACK #10", exact: true }).click();
+await page.getByRole("button", { name: "ACK #11", exact: true }).click();
+await page.getByRole("button", { name: "ACK #15", exact: true }).waitFor();
+const shipping = page.getByRole("row", { name: /shipping/ });
+await shipping.getByRole("cell", { name: "#11", exact: true }).waitFor();
+await shipping.getByRole("cell", { name: "4", exact: true }).waitFor();
 await shot(page, "groups");
-await reading.return();
-consumer.close();
+await page.getByRole("button", { name: "LEAVE" }).click();
 
 // Connections: one server up, one down
 await page.goto("/connections");

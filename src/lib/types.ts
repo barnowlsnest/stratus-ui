@@ -87,4 +87,6 @@ export type OpRequest =
   /** An empty `startId` is the topic's first record. */
   | { op: "group-create"; group: string; startId: string }
   | { op: "group-move"; group: string; nextId: string }
-  | { op: "group-delete"; group: string };
+  | { op: "group-delete"; group: string }
+  | { op: "group-ack"; group: string; ids: string[] }
+  | { op: "group-nack"; group: string; ids: string[]; delayMs: number };

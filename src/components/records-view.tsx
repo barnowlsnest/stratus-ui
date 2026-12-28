@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isMissingTopic } from "@/lib/client/api";
-import { b64ToBytes, clock, clockMs, dateMs, download, preview, prettyJson, sizeLabel, toHex, toText } from "@/lib/client/bytes";
+import { clock, clockMs, dateMs, preview, sizeLabel } from "@/lib/client/bytes";
 import { topicLabel } from "@/lib/topic";
 import { parseTime, TIME_FORMATS } from "@/lib/time";
 import type { StreamRecord, TimePage } from "@/lib/types";
 import { AppendForm, DeleteForm, ReconcileForm } from "@/components/op-forms";
+import { RecordDialog, tabClass, toRec, type Rec } from "@/components/record-dialog";
 import { useStratus } from "@/components/stratus-provider";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -19,20 +20,6 @@ const BUFFER = 5000;
 /** The most records one range read returns (see /api/records); the default window ends at the stream's last ID. */
 const WINDOW = 500;
 const HOVER = "rounded-md hover:bg-panel";
-
-interface Rec {
-  id: number;
-  bytes: Uint8Array;
-  text: string;
-  /** When the server wrote the record if `written`, otherwise when this browser received it: only a search by time returns write times. */
-  time: Date;
-  written: boolean;
-}
-
-const toRec = (r: StreamRecord, time: Date, written = false): Rec => {
-  const bytes = b64ToBytes(r.data);
-  return { id: r.id, bytes, text: toText(bytes), time, written };
-};
 
 const MODES = [
   { mode: "range", label: "RANGE" },
@@ -55,9 +42,6 @@ const OPS: { op: Op; name: string; desc: string; tone: "lime" | "red" | "amber";
   { op: "delete", name: "DELETE", desc: "delete the records before an id", tone: "red", text: "text-red", hover: "hover:shadow-[inset_0_0_0_1px_var(--color-red)]" },
   { op: "reconcile", name: "RECONCILE", desc: "rebuild the in-memory cache", tone: "amber", text: "text-amber", hover: "hover:shadow-[inset_0_0_0_1px_var(--color-amber)]" },
 ];
-
-const VIEWS = ["pretty", "text", "hex"] as const;
-type View = (typeof VIEWS)[number];
 
 /** "30s", "30" or "2m" as seconds. */
 function seconds(raw: string): number {
@@ -90,7 +74,6 @@ export function RecordsView() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [full, setFull] = useState(false);
-  const [view, setView] = useState<View>("pretty");
   const [op, setOp] = useState<Op | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const source = useRef<EventSource | null>(null);
@@ -283,7 +266,6 @@ export function RecordsView() {
     ["SYNC", syncedAt && age !== null ? `${clock(new Date(syncedAt))} · ${age}s` : "—"],
   ];
 
-  const body = sel ? (view === "hex" ? toHex(sel.bytes) : view === "text" ? sel.text : prettyJson(sel.text)) : "";
   const emptyText = {
     range: "no records in this stream yet",
     tail: following ? "waiting for records" : "press FOLLOW to tail the stream",
@@ -293,9 +275,6 @@ export function RecordsView() {
         ? `no records written from ${dateMs(found.start)} to ${dateMs(found.end)}`
         : `no records written since ${dateMs(found.start)}`,
   }[mode];
-  const tabClass = (on: boolean) =>
-    `min-h-11 cursor-pointer border px-3 text-sm font-bold ${on ? "border-magenta bg-magenta text-void" : "border-magenta text-text hover:bg-panel"}`;
-
   return (
     <main className="flex flex-1 flex-wrap items-stretch gap-4">
       <Panel
@@ -505,34 +484,7 @@ export function RecordsView() {
         </Panel>
       </div>
 
-      <Dialog
-        open={full && !!sel}
-        onClose={() => setFull(false)}
-        title={`RECORD #${sel?.id ?? ""}`}
-        maxWidth={980}
-        meta={<span className="text-xs text-violet">{sel ? `${topicLabel(topic)} · ${sel.written ? `written ${dateMs(sel.time)}` : `received ${clockMs(sel.time)}`} · ${sel.bytes.length} bytes` : ""}</span>}
-      >
-        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Payload view">
-          {VIEWS.map((v) => (
-            <button key={v} role="tab" aria-selected={view === v} onClick={() => setView(v)} className={tabClass(view === v)}>
-              {v.toUpperCase()}
-            </button>
-          ))}
-        </div>
-        <pre className="m-0 max-h-[520px] min-h-[360px] overflow-auto whitespace-pre-wrap bg-panel p-3 text-xs leading-[1.6] [overflow-wrap:anywhere]">{body}</pre>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button onClick={() => navigator.clipboard.writeText(body)}>COPY</Button>
-          <Button title="Save the payload as a UTF-8 .txt file" onClick={() => sel && download(`record-${sel.id}.txt`, sel.text, "text/plain;charset=utf-8")}>
-            DOWNLOAD TEXT
-          </Button>
-          <Button title="Save the payload as raw bytes (.bin), unchanged" onClick={() => sel && download(`record-${sel.id}.bin`, sel.bytes as BlobPart, "application/octet-stream")}>
-            DOWNLOAD BYTES
-          </Button>
-          <Button tone="magenta" onClick={() => setFull(false)}>
-            CLOSE
-          </Button>
-        </div>
-      </Dialog>
+      <RecordDialog record={full ? sel : null} topic={topic} onClose={() => setFull(false)} />
 
       {OPS.map((o) => (
         <Dialog key={o.op} open={op === o.op} onClose={() => setOp(null)} title={o.name} tone={o.tone}>

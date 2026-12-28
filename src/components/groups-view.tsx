@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, isMissingTopic, post } from "@/lib/client/api";
 import { groupProblem, topicLabel, topicQuery } from "@/lib/topic";
 import type { GroupInfo, OpRequest } from "@/lib/types";
+import { GroupReader, JoinForm, type Join } from "@/components/group-reader";
 import { Actions, Desc, Result, Target, useCommand } from "@/components/op-forms";
 import { useStratus } from "@/components/stratus-provider";
 import { Button } from "@/components/ui/button";
@@ -30,12 +31,23 @@ interface FormProps {
 
 const send = (topic: string, op: OpRequest) => post<object>(`/api/ops${topicQuery(topic)}`, op);
 
-function NewGroupForm({ onDone, onCancel }: FormProps) {
+function NewGroupForm({ onDone, onCancel, onJoin }: FormProps & { onJoin: (group: string) => void }) {
   const { topic } = useStratus();
   const [name, setName] = useState("");
   const [startId, setStartId] = useState("");
   const problem = name === "" ? null : groupProblem(name);
-  const cmd = useCommand(() => send(topic, { op: "group-create", group: name, startId: startId.trim() }), () => onDone(`group ${name} created`));
+  const joining = useRef(false);
+  const cmd = useCommand(
+    () => send(topic, { op: "group-create", group: name, startId: startId.trim() }),
+    () => {
+      onDone(`group ${name} created`);
+      if (joining.current) onJoin(name);
+    },
+  );
+  const create = (join: boolean) => {
+    joining.current = join;
+    void cmd.exec();
+  };
 
   return (
     <>
@@ -50,7 +62,10 @@ function NewGroupForm({ onDone, onCancel }: FormProps) {
       </Field>
       {cmd.error && <Result ok={false}>{cmd.error}</Result>}
       <Actions onCancel={onCancel}>
-        <Button tone="lime" disabled={cmd.busy || name === "" || !!problem} onClick={cmd.exec}>
+        <Button tone="cyan" disabled={cmd.busy || name === "" || !!problem} onClick={() => create(true)}>
+          CREATE AND JOIN
+        </Button>
+        <Button tone="lime" disabled={cmd.busy || name === "" || !!problem} onClick={() => create(false)}>
           CREATE GROUP
         </Button>
       </Actions>
@@ -100,7 +115,7 @@ function DeleteGroupForm({ group, onDone, onCancel }: FormProps & { group: strin
   );
 }
 
-type Open = { form: "new" } | { form: "move" | "delete"; group: string };
+type Open = { form: "new" } | { form: "move" | "delete" | "join"; group: string };
 
 /** Starts over when the server or the topic changes: a group belongs to one topic. */
 export function GroupsView() {
@@ -109,11 +124,13 @@ export function GroupsView() {
 }
 
 function TopicGroups() {
-  const { topic, topicMissing, status, error: offline, syncedAt, autoRefresh, setAutoRefresh } = useStratus();
+  const { conn, topic, topicMissing, status, error: offline, syncedAt, autoRefresh, setAutoRefresh } = useStratus();
   const [groups, setGroups] = useState<GroupInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Open | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  // `session` tells two reads of one group apart, so joining again starts over.
+  const [reading, setReading] = useState<{ join: Join; session: number; ended: boolean } | null>(null);
 
   // Follows the stream info, which the provider reloads on its timer and after every command.
   useEffect(() => {
@@ -148,7 +165,7 @@ function TopicGroups() {
   const failure = status === "offline" ? offline : error;
 
   return (
-    <main className="flex flex-1 items-stretch">
+    <main className="flex flex-1 flex-col items-stretch gap-4">
       <Panel
         title="GROUPS"
         border="magenta"
@@ -201,6 +218,9 @@ function TopicGroups() {
                     ))}
                     <td className="px-2 py-1">
                       <div className="flex justify-end gap-2">
+                        <Button small tone="lime" aria-haspopup="dialog" aria-label={`JOIN ${g.name}`} disabled={!!reading && !reading.ended} onClick={() => start({ form: "join", group: g.name })}>
+                          JOIN
+                        </Button>
                         <Button small tone="cyan" aria-haspopup="dialog" aria-label={`MOVE ${g.name}`} onClick={() => start({ form: "move", group: g.name })}>
                           MOVE
                         </Button>
@@ -219,8 +239,31 @@ function TopicGroups() {
         )}
       </Panel>
 
+      {reading && conn && (
+        <GroupReader
+          key={reading.session}
+          join={reading.join}
+          connId={conn.id}
+          topic={topic}
+          onEnded={() => setReading((r) => r && { ...r, ended: true })}
+          onLeave={() => setReading(null)}
+        />
+      )}
+
+      <Dialog open={open?.form === "join"} onClose={close} title={`JOIN ${open?.form === "join" ? open.group : ""}`} tone="lime">
+        {open?.form === "join" && (
+          <JoinForm
+            group={open.group}
+            onCancel={close}
+            onJoin={(join) => {
+              close();
+              setReading((r) => ({ join, session: (r?.session ?? 0) + 1, ended: false }));
+            }}
+          />
+        )}
+      </Dialog>
       <Dialog open={open?.form === "new"} onClose={close} title="NEW GROUP" tone="lime">
-        <NewGroupForm onCancel={close} onDone={finish} />
+        <NewGroupForm onCancel={close} onDone={finish} onJoin={(group) => setOpen({ form: "join", group })} />
       </Dialog>
       <Dialog open={open?.form === "move"} onClose={close} title={`MOVE ${open?.form === "move" ? open.group : ""}`} tone="amber">
         {open?.form === "move" && <MoveGroupForm group={open.group} onCancel={close} onDone={finish} />}

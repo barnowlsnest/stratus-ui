@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { connectionFor, fail, topicFor } from "@/lib/server/api";
 import { readJsonBounded } from "@/lib/server/body";
-import { addRecord, createGroup, deleteGroup, deleteUpTo, moveGroup, reconcile } from "@/lib/server/stratus";
+import { ackGroup, addRecord, createGroup, deleteGroup, deleteUpTo, moveGroup, nackGroup, reconcile } from "@/lib/server/stratus";
 import { groupProblem } from "@/lib/topic";
 import type { OpRequest } from "@/lib/types";
 
@@ -15,6 +15,8 @@ const badRequest = (error: string) => NextResponse.json({ error }, { status: 400
 
 /** What makes a group name unusable, or null. */
 const badGroup = (v: unknown) => (typeof v === "string" ? groupProblem(v) : "A group needs a name");
+
+const isIds = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(isId);
 
 /** Decodes standard base64 once; null when it has stray characters or bad padding (it must encode back to the same text). */
 function decodeBase64(v: unknown): Buffer | null {
@@ -66,6 +68,21 @@ export async function POST(req: NextRequest) {
         const problem = badGroup(body.group);
         if (problem) return badRequest(problem);
         await deleteGroup(conn, topic, body.group);
+        return NextResponse.json({});
+      }
+      case "group-ack":
+      case "group-nack": {
+        const problem = badGroup(body.group);
+        if (problem) return badRequest(problem);
+        if (!isIds(body.ids)) return badRequest("IDs must be non-zero numbers up to 2^64 - 1");
+        const ids = body.ids.map((id) => id.trim());
+        if (body.op === "group-ack") {
+          await ackGroup(conn, topic, body.group, ids);
+          return NextResponse.json({});
+        }
+        const delayMs = body.delayMs ?? 0;
+        if (!Number.isSafeInteger(delayMs) || delayMs < 0) return badRequest("Delay must be a whole number of milliseconds");
+        await nackGroup(conn, topic, body.group, ids, delayMs);
         return NextResponse.json({});
       }
       default:
