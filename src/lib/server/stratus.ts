@@ -1,7 +1,7 @@
 import "server-only";
 import { status, type ServiceError } from "@grpc/grpc-js";
 import { createStratusClient, type OutputRecord, type Range, type StratusClient } from "ts-stratus";
-import type { AddResult, DeleteResult, StreamInfo, StreamRange, StreamRecord, TimePage } from "@/lib/types";
+import type { AddResult, DeleteResult, GroupInfo, StreamInfo, StreamRange, StreamRecord, TimePage } from "@/lib/types";
 import type { Connection } from "./connections";
 
 /** One response is held in memory whole; a range of very large records past this is refused instead. */
@@ -167,6 +167,68 @@ export function deleteUpTo(c: Connection, topic: string, endId: string): Promise
 
 export function reconcile(c: Connection, topic: string): Promise<StreamRange> {
   return run(async () => range(await clientFor(c).reconcileCache({ topic, deadlineMs: 60_000 })));
+}
+
+/** Runs a call that came with consumer groups; an older server does not know it. */
+async function runGroups<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await run(fn);
+  } catch (e) {
+    if (e instanceof StratusError && e.code === "UNIMPLEMENTED") throw new StratusError("Listing topics and consumer groups need Stratus v1.15.0 or newer", e.code);
+    throw e;
+  }
+}
+
+/** The names of all topics, sorted; the default stream is the empty name. */
+export function listTopics(c: Connection): Promise<string[]> {
+  return runGroups(() => clientFor(c).listTopics({ deadlineMs: 5_000 }));
+}
+
+export function listGroups(c: Connection, topic: string): Promise<GroupInfo[]> {
+  return runGroups(async () =>
+    (await clientFor(c).listGroups({ topic, deadlineMs: 5_000 })).map((g) => ({
+      name: g.name,
+      position: safe(g.position),
+      lag: safe(g.lag),
+      held: safe(g.held),
+      delayed: safe(g.delayed),
+      ackedAhead: safe(g.ackedAhead),
+      members: safe(g.members),
+      removed: safe(g.removedRecords),
+    })),
+  );
+}
+
+/** How long a new group's first record is waited for; a join has no other sign of success. */
+const JOIN_MS = 2_000;
+
+/**
+ * Creates a group. The server does that only when a consumer joins, so this joins and leaves at once,
+ * which gives back the record it may have been handed. A group that exists is refused: joining it
+ * would take a record from its consumers for a moment.
+ */
+export async function createGroup(c: Connection, topic: string, group: string, startId: string): Promise<void> {
+  const exists = async () => (await listGroups(c, topic)).some((g) => g.name === group);
+  if (await exists()) throw new StratusError(`Group ${group} already exists`, "GROUP_EXISTS");
+  try {
+    await runGroups(async () => {
+      const options = { topic, startId: BigInt(startId || 0), maxUnacked: 1, ackTimeoutMs: 30_000, deadlineMs: JOIN_MS };
+      for await (const _ of clientFor(c).readGroup(group, options)) break;
+    });
+  } catch (e) {
+    // No record was waiting, so the join ran until its deadline. The list says whether it got as far as creating the group.
+    if (!(e instanceof StratusError && e.code === "DEADLINE_EXCEEDED" && (await exists()))) throw e;
+  }
+}
+
+/** Makes `nextId` the next record the group gets. The server refuses it while the group has members. */
+export function moveGroup(c: Connection, topic: string, group: string, nextId: string): Promise<void> {
+  return runGroups(() => clientFor(c).setGroupPosition(group, BigInt(nextId), { topic, deadlineMs: 10_000 }));
+}
+
+/** The server refuses it while the group has members. */
+export function deleteGroup(c: Connection, topic: string, group: string): Promise<void> {
+  return runGroups(() => clientFor(c).deleteGroup(group, { topic, deadlineMs: 10_000 }));
 }
 
 /** Yields at most `n` records, then returns, which cancels the underlying call. */

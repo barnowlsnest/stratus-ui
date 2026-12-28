@@ -202,6 +202,48 @@ test("appends to a topic and shows only that topic", async ({ page }) => {
   await expect(page.getByText(`topic ${topic}`)).toHaveCount(2);
 });
 
+test("picks a topic from the server's list, and creates, moves and deletes a group in it", async ({ page }) => {
+  await openConnection(page);
+  // Fixed, so repeated runs do not use up the server's topics; the group is new every run and deleted at the end.
+  const topic = "e2e-ui-groups";
+  const group = `group-${Date.now()}`;
+  for (const payload of ["one", "two"]) await appendThroughDialog(page, payload, topic);
+
+  await page.getByRole("button", { name: "LIST", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: topic, exact: true }).click();
+  await expect(page.getByLabel("Current topic")).toHaveValue(topic);
+
+  await page.getByRole("link", { name: "GROUPS" }).click();
+  await page.getByRole("button", { name: "NEW GROUP" }).click();
+  await page.getByRole("dialog").getByLabel("GROUP").fill(group);
+  await page.getByRole("button", { name: "CREATE GROUP" }).click();
+  await expect(page.getByText(`group ${group} created`)).toBeVisible();
+  const row = page.getByRole("row").filter({ hasText: group });
+  await expect(row).toBeVisible();
+  // The console has left the group once it has no members.
+  await expect(row.getByRole("cell").nth(5)).toHaveText("0");
+
+  const end = await page.evaluate(async (t) => (await (await fetch(`/api/info?topic=${t}`)).json()).range.end as number, topic);
+  await row.getByRole("button", { name: `MOVE ${group}` }).click();
+  await page.getByLabel("NEXT ID").fill(String(end));
+  await page.getByRole("dialog").getByRole("button", { name: "MOVE GROUP", exact: true }).click();
+  await expect(row.getByRole("cell").nth(0)).toHaveText(`#${end - 1}`);
+  await expect(row.getByRole("cell").nth(1)).toHaveText("1");
+
+  // Cancelling keeps it.
+  await row.getByRole("button", { name: `DELETE ${group}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "CANCEL" }).click();
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: `DELETE ${group}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "DELETE GROUP", exact: true }).click();
+  await expect(page.getByText(`group ${group} deleted`)).toBeVisible();
+  await expect(row).toBeHidden();
+
+  await switchTopic(page, `e2e-missing-${Date.now()}`);
+  await expect(page.getByText("this topic does not exist yet")).toBeVisible();
+  await expect(page.getByRole("button", { name: "NEW GROUP" })).toBeDisabled();
+});
+
 test("deletes and reconciles from the Operations page", async ({ page }) => {
   await openConnection(page);
   await appendThroughDialog(page, "operations");

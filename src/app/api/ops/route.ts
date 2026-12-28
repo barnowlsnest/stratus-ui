@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { connectionFor, fail, topicFor } from "@/lib/server/api";
 import { readJsonBounded } from "@/lib/server/body";
-import { addRecord, deleteUpTo, reconcile } from "@/lib/server/stratus";
+import { addRecord, createGroup, deleteGroup, deleteUpTo, moveGroup, reconcile } from "@/lib/server/stratus";
+import { groupProblem } from "@/lib/topic";
 import type { OpRequest } from "@/lib/types";
 
 /** Above the server's default 4 MiB message limit, leaving room for servers configured higher (8 MiB once base64 adds a third). */
@@ -10,6 +11,11 @@ const UINT64_MAX = 2n ** 64n - 1n;
 
 const isId = (v: unknown): v is string => typeof v === "string" && /^[1-9]\d*$/.test(v.trim()) && BigInt(v.trim()) <= UINT64_MAX;
 
+const badRequest = (error: string) => NextResponse.json({ error }, { status: 400 });
+
+/** What makes a group name unusable, or null. */
+const badGroup = (v: unknown) => (typeof v === "string" ? groupProblem(v) : "A group needs a name");
+
 /** Decodes standard base64 once; null when it has stray characters or bad padding (it must encode back to the same text). */
 function decodeBase64(v: unknown): Buffer | null {
   if (typeof v !== "string") return null;
@@ -17,7 +23,7 @@ function decodeBase64(v: unknown): Buffer | null {
   return bytes.toString("base64") === v ? bytes : null;
 }
 
-/** Append, delete and reconcile: the three commands that change the stream. The topic is in the query, as for reads. */
+/** The commands that change a stream or its consumer groups. The topic is in the query, as for reads. */
 export async function POST(req: NextRequest) {
   const read = await readJsonBounded(req, MAX_BODY_BYTES);
   if (!read.ok) return NextResponse.json({ error: read.error }, { status: read.status });
@@ -41,6 +47,27 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(await deleteUpTo(conn, topic, body.endId.trim()));
       case "reconcile":
         return NextResponse.json({ range: await reconcile(conn, topic) });
+      case "group-create": {
+        const problem = badGroup(body.group);
+        if (problem) return badRequest(problem);
+        const startId = body.startId ?? "";
+        if (startId !== "" && !isId(startId)) return badRequest("Start ID must be empty or a non-zero number up to 2^64 - 1");
+        await createGroup(conn, topic, body.group, startId.trim());
+        return NextResponse.json({});
+      }
+      case "group-move": {
+        const problem = badGroup(body.group);
+        if (problem) return badRequest(problem);
+        if (!isId(body.nextId)) return badRequest("Next ID must be a non-zero number up to 2^64 - 1");
+        await moveGroup(conn, topic, body.group, body.nextId.trim());
+        return NextResponse.json({});
+      }
+      case "group-delete": {
+        const problem = badGroup(body.group);
+        if (problem) return badRequest(problem);
+        await deleteGroup(conn, topic, body.group);
+        return NextResponse.json({});
+      }
       default:
         return NextResponse.json({ error: "Unknown operation" }, { status: 400 });
     }

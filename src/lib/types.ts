@@ -60,6 +60,21 @@ export interface DeleteResult {
   stream: StreamRange;
 }
 
+/** A consumer group of a topic, as the server describes it. */
+export interface GroupInfo {
+  name: string;
+  /** The last ID the group is done with, all before it included. */
+  position: number;
+  /** Records after `position` that are not acked, held ones included. */
+  lag: number;
+  held: number;
+  delayed: number;
+  ackedAhead: number;
+  members: number;
+  /** Records deleted from the topic before the group acked them. */
+  removed: number;
+}
+
 export interface ApiError {
   error: string;
   code?: string;
@@ -68,4 +83,8 @@ export interface ApiError {
 export type OpRequest =
   | { op: "append"; dedupKey: string; data: string }
   | { op: "delete"; endId: string }
-  | { op: "reconcile" };
+  | { op: "reconcile" }
+  /** An empty `startId` is the topic's first record. */
+  | { op: "group-create"; group: string; startId: string }
+  | { op: "group-move"; group: string; nextId: string }
+  | { op: "group-delete"; group: string };
