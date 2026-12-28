@@ -4,14 +4,17 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/field";
 import { Logo } from "@/components/ui/logo";
 import { useStratus, type Status } from "@/components/stratus-provider";
-import { topicProblem } from "@/lib/topic";
+import { api } from "@/lib/client/api";
+import { topicLabel, topicProblem } from "@/lib/topic";
 
 const NAV = [
   { href: "/connections", label: "CONNECTIONS" },
   { href: "/", label: "RECORDS" },
+  { href: "/groups", label: "GROUPS" },
   { href: "/operations", label: "OPERATIONS" },
 ];
 
@@ -22,11 +25,59 @@ const STATUS: Record<Status, { text: string; tone: string }> = {
   none: { text: "▷ NOT CONNECTED", tone: "text-violet" },
 };
 
-/** Chooses the topic every page works on. Stratus cannot list topics, so the name is typed. */
+/** The topics of the server, to pick one from. Mounted when its dialog opens, so the list is fresh each time. */
+function TopicList({ onPick }: { onPick: (topic: string) => void }) {
+  const { topic } = useStratus();
+  const [topics, setTopics] = useState<string[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let open = true;
+    api<{ topics: string[] }>("/api/topics").then(
+      (res) => open && setTopics(res.topics),
+      (e: unknown) => open && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      open = false;
+    };
+  }, []);
+
+  if (error)
+    return (
+      <>
+        <p role="alert" className="m-0 bg-panel px-3 py-2 text-[13px] text-red">
+          ▲ {error}
+        </p>
+        <p className="m-0 text-violet">You can still type a name in the TOPIC box.</p>
+      </>
+    );
+  if (!topics) return <p className="m-0 text-violet">loading</p>;
+  return (
+    <ul className="m-0 flex max-h-[60vh] list-none flex-col overflow-y-auto p-0">
+      {topics.map((t) => (
+        <li key={t}>
+          <button
+            type="button"
+            aria-current={t === topic ? "true" : undefined}
+            onClick={() => onPick(t)}
+            className={`flex min-h-11 w-full cursor-pointer items-center gap-2 px-2 text-left text-sm hover:bg-panel ${t === topic ? "bg-panel font-bold text-cyan" : "text-text"}`}
+          >
+            <span aria-hidden className="w-3 flex-none text-magenta">
+              {t === topic ? "◆" : ""}
+            </span>
+            <span className={`min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] ${t === "" ? "italic" : ""}`}>{topicLabel(t)}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Chooses the topic every page works on: picked from the server's list, or typed, as a new topic is not on it. */
 function TopicPicker() {
   const { conn, topic, topicMissing, selectTopic } = useStratus();
   const [draft, setDraft] = useState(topic);
   useEffect(() => setDraft(topic), [conn?.id, topic]);
+  const [listing, setListing] = useState(false);
   const problem = topicProblem(draft);
 
   return (
@@ -47,6 +98,18 @@ function TopicPicker() {
       <Button type="submit" small disabled={draft === topic || !!problem}>
         SWITCH
       </Button>
+      <Button small tone="ghost" aria-haspopup="dialog" onClick={() => setListing(true)}>
+        LIST
+      </Button>
+      <Dialog open={listing} onClose={() => setListing(false)} title="TOPICS">
+        <TopicList
+          onPick={(next) => {
+            setListing(false);
+            setDraft(next);
+            if (next !== topic) selectTopic(next);
+          }}
+        />
+      </Dialog>
       {problem ? (
         <span role="alert" className="text-xs text-red">
           {problem}

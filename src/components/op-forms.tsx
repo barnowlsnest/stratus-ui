@@ -20,7 +20,7 @@ interface FormProps {
 
 const range = (r: StreamRange) => `#${r.start} → #${r.end}`;
 
-function Result({ ok, children }: { ok: boolean; children: ReactNode }) {
+export function Result({ ok, children }: { ok: boolean; children: ReactNode }) {
   return (
     <div role={ok ? "status" : "alert"} className={`bg-panel px-3 py-2 text-[13px] ${ok ? "text-lime" : "text-red"}`}>
       {ok ? "◆ " : "▲ "}
@@ -29,7 +29,7 @@ function Result({ ok, children }: { ok: boolean; children: ReactNode }) {
   );
 }
 
-function Actions({ onCancel, children }: { onCancel?: () => void; children: ReactNode }) {
+export function Actions({ onCancel, children }: { onCancel?: () => void; children: ReactNode }) {
   return (
     <div className="flex flex-wrap justify-end gap-2">
       {onCancel && (
@@ -42,9 +42,9 @@ function Actions({ onCancel, children }: { onCancel?: () => void; children: Reac
   );
 }
 
-const Desc = ({ children }: { children: ReactNode }) => <p className="m-0 text-violet">{children}</p>;
+export const Desc = ({ children }: { children: ReactNode }) => <p className="m-0 text-violet">{children}</p>;
 
-function useCommand<T>(run: () => Promise<T>, onDone?: () => void) {
+export function useCommand<T>(run: () => Promise<T>, onDone?: () => void) {
   const { refresh } = useStratus();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +67,7 @@ function useCommand<T>(run: () => Promise<T>, onDone?: () => void) {
 }
 
 /** Which stream a command acts on, as part of a sentence. */
-const Target = ({ topic }: { topic: string }) => (
+export const Target = ({ topic }: { topic: string }) => (
   <strong className="text-cyan [overflow-wrap:anywhere]">{topic === "" ? "the default stream" : `topic ${topic}`}</strong>
 );
 

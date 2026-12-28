@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { STRATUS_ADDRESS } from "./env";
+import { createStratusClient } from "ts-stratus";
+import { BASE_URL, STRATUS_ADDRESS } from "./env";
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
 
@@ -365,6 +366,205 @@ test.describe("topics", () => {
     for (const path of ["info", "records", "tail"]) expect((await request.get(url(path, long))).status(), path).toBe(400);
     expect((await request.post(url("ops", long), { data: { op: "reconcile" } })).status()).toBe(400);
     expect((await request.post(`/api/ops?conn=${conn}`, { data: { op: "delete", endId: "1", topic: TOPIC } })).status()).toBe(400);
+  });
+});
+
+test.describe("consumer groups", () => {
+  // Fixed, like the topic above, and each test removes its group: a server allows 16 per topic by default.
+  const TOPIC = "e2e-groups";
+  const GROUP = "workers ✓";
+  const url = (path: string, topic = TOPIC) => `/api/${path}?conn=${conn}&topic=${encodeURIComponent(topic)}`;
+  const op = (request: APIRequestContext, data: object, topic = TOPIC) => request.post(url("ops", topic), { data });
+
+  async function appendTo(request: APIRequestContext, payload: string, topic = TOPIC): Promise<number> {
+    const res = await op(request, { op: "append", dedupKey: dedupKey(), data: b64(payload) }, topic);
+    expect(res.status()).toBe(200);
+    return (await res.json()).added.start;
+  }
+
+  async function groups(request: APIRequestContext, topic = TOPIC) {
+    const res = await request.get(url("groups", topic));
+    expect(res.status()).toBe(200);
+    return (await res.json()).groups as { name: string; position: number; lag: number; held: number; members: number }[];
+  }
+
+  const find = async (request: APIRequestContext) => (await groups(request)).find((g) => g.name === GROUP);
+
+  /** The server ends a membership shortly after the consumer leaves, and refuses to change the group until then. */
+  const idle = (request: APIRequestContext) => expect.poll(async () => (await find(request))?.members ?? 0).toBe(0);
+
+  test.beforeEach(async ({ request }) => {
+    await appendTo(request, "there is a topic");
+    await idle(request);
+    await op(request, { op: "group-delete", group: GROUP });
+  });
+
+  test.afterAll(async ({ request }) => {
+    await idle(request);
+    await op(request, { op: "group-delete", group: GROUP });
+  });
+
+  test("the topics of the server are listed, the default one included", async ({ request }) => {
+    const { topics } = await (await request.get(`/api/topics?conn=${conn}`)).json();
+    expect(topics).toEqual(expect.arrayContaining(["", TOPIC]));
+  });
+
+  test("a new group appears in its topic only, at its start", async ({ request }) => {
+    const id = await appendTo(request, "first of the group");
+    await appendTo(request, "second");
+    expect((await op(request, { op: "group-create", group: GROUP, startId: String(id) })).status()).toBe(200);
+    await idle(request);
+    expect(await find(request)).toMatchObject({ position: id - 1, lag: 2, held: 0 });
+    expect((await groups(request, "")).some((g) => g.name === GROUP)).toBe(false);
+  });
+
+  test("a group can start at the first record, or after the last one", async ({ request }) => {
+    const { range } = await (await request.get(url("info"))).json();
+    expect((await op(request, { op: "group-create", group: GROUP, startId: "" })).status()).toBe(200);
+    expect(await find(request)).toMatchObject({ position: range.start - 1, lag: range.end - range.start + 1 });
+    await idle(request);
+    expect((await op(request, { op: "group-delete", group: GROUP })).status()).toBe(200);
+
+    // No record is waiting there, so the console learns from the list that the group was created.
+    expect((await op(request, { op: "group-create", group: GROUP, startId: String(range.end + 1) })).status()).toBe(200);
+    expect(await find(request)).toMatchObject({ position: range.end, lag: 0 });
+  });
+
+  test("the position moves when a consumer acks, and the group cannot be changed while it reads", async ({ request }) => {
+    const ids = [await appendTo(request, "one"), await appendTo(request, "two"), await appendTo(request, "three")];
+    await op(request, { op: "group-create", group: GROUP, startId: String(ids[0]) });
+    await idle(request);
+
+    const client = createStratusClient({ address: STRATUS_ADDRESS, token: "" });
+    try {
+      for await (const records of client.readGroup(GROUP, { topic: TOPIC, maxUnacked: 1, ackTimeoutMs: 30_000, deadlineMs: 20_000 })) {
+        expect(records.map((r) => Number(r.id))).toEqual([ids[0]]);
+        await client.ackGroup(GROUP, [ids[0]], { topic: TOPIC });
+        await expect.poll(() => find(request)).toMatchObject({ position: ids[0], lag: 2, held: 1, members: 1 });
+
+        for (const data of [
+          { op: "group-move", group: GROUP, nextId: String(ids[0]) },
+          { op: "group-delete", group: GROUP },
+        ]) {
+          const refused = await op(request, data);
+          expect(refused.status()).toBe(502);
+          expect((await refused.json()).code).toBe("FAILED_PRECONDITION");
+        }
+        const again = await op(request, { op: "group-create", group: GROUP, startId: "" });
+        expect(again.status()).toBe(409);
+        expect((await again.json()).code).toBe("GROUP_EXISTS");
+        break;
+      }
+    } finally {
+      client.close();
+    }
+
+    await idle(request);
+    expect((await op(request, { op: "group-move", group: GROUP, nextId: String(ids[2]) })).status()).toBe(200);
+    expect(await find(request)).toMatchObject({ position: ids[1], lag: 1 });
+    expect((await op(request, { op: "group-delete", group: GROUP })).status()).toBe(200);
+    expect(await find(request)).toBeUndefined();
+  });
+
+  /** Joins through the console, as the browser does, and collects its events until `leave`. */
+  async function join(max: number, ackTimeoutMs: number) {
+    const abort = new AbortController();
+    const res = await fetch(`${BASE_URL}${url("groups/read")}&group=${encodeURIComponent(GROUP)}&max=${max}&ackTimeoutMs=${ackTimeoutMs}`, {
+      headers: { accept: "text/event-stream" },
+      signal: abort.signal,
+    });
+    let text = "";
+    const done = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body!) text += decoder.decode(chunk, { stream: true });
+    })().catch(() => undefined);
+    // Only whole events, without the opening comment.
+    const events = () => parseEvents(text.slice(0, text.lastIndexOf("\n\n") + 2).replace(/^: .*\n\n/, ""));
+    const ids = () => events().filter((e) => e.event === "records").flatMap((e) => (e.data as { id: number }[]).map((r) => r.id));
+    return { events, ids, done, leave: () => abort.abort() };
+  }
+
+  test("a consumer in the console gets records, acks and nacks them", async ({ request }) => {
+    const ids = [await appendTo(request, "one"), await appendTo(request, "two"), await appendTo(request, "three")];
+    await op(request, { op: "group-create", group: GROUP, startId: String(ids[0]) });
+    await idle(request);
+    const member = await join(2, 30_000);
+    try {
+      // Two at once, and the third only when there is room.
+      await expect.poll(member.ids).toEqual(ids.slice(0, 2));
+      expect(await find(request)).toMatchObject({ held: 2, members: 1 });
+      expect((await op(request, { op: "group-ack", group: GROUP, ids: [String(ids[0])] })).status()).toBe(200);
+      await expect.poll(member.ids).toEqual(ids);
+      expect(await find(request)).toMatchObject({ position: ids[0], lag: 2 });
+
+      // A nack brings the record back, after its delay if it has one.
+      expect((await op(request, { op: "group-nack", group: GROUP, ids: [String(ids[1])], delayMs: 0 })).status()).toBe(200);
+      await expect.poll(member.ids).toEqual([...ids, ids[1]]);
+      expect((await op(request, { op: "group-nack", group: GROUP, ids: [String(ids[1])], delayMs: 60_000 })).status()).toBe(200);
+      expect(await find(request)).toMatchObject({ delayed: 1, held: 1 });
+      expect((await op(request, { op: "group-ack", group: GROUP, ids: ids.slice(1).map(String) })).status()).toBe(200);
+      expect(await find(request)).toMatchObject({ position: ids[2], lag: 0, held: 0 });
+    } finally {
+      member.leave();
+    }
+  });
+
+  test("leaving takes effect at once, with records held and while waiting for one", async ({ request }) => {
+    const id = await appendTo(request, "held");
+    await op(request, { op: "group-create", group: GROUP, startId: String(id) });
+    await idle(request);
+    const holding = await join(1, 30_000);
+    await expect.poll(holding.ids).toEqual([id]);
+    holding.leave();
+    await expect.poll(() => find(request), { timeout: 2_000 }).toMatchObject({ members: 0, held: 0, position: id - 1 });
+
+    await op(request, { op: "group-move", group: GROUP, nextId: String(id + 1) });
+    const waiting = await join(1, 30_000);
+    await expect.poll(async () => (await find(request))?.members).toBe(1);
+    waiting.leave();
+    await expect.poll(async () => (await find(request))?.members, { timeout: 2_000 }).toBe(0);
+  });
+
+  test("holding a record past the ack timeout ends the read with ABORTED", async ({ request }) => {
+    const id = await appendTo(request, "too slow");
+    await op(request, { op: "group-create", group: GROUP, startId: String(id) });
+    await idle(request);
+    const member = await join(1, 300);
+    await member.done;
+    expect(member.ids()).toEqual([id]);
+    expect(member.events().at(-1)).toMatchObject({ event: "error", data: { code: "ABORTED" } });
+    expect(await find(request)).toMatchObject({ members: 0, held: 0, position: id - 1 });
+  });
+
+  test("joining an unknown group fails and does not create it", async ({ request }) => {
+    const member = await join(1, 30_000);
+    await member.done;
+    expect(member.events()).toEqual([{ event: "error", data: expect.objectContaining({ code: "NOT_FOUND" }) }]);
+    expect(await find(request)).toBeUndefined();
+    const read = `${url("groups/read")}&group=${encodeURIComponent(GROUP)}`;
+    expect((await request.get(`${read}&max=1&ackTimeoutMs=1000`)).status()).toBe(404);
+    for (const query of ["", "&max=0&ackTimeoutMs=1000", "&max=1&ackTimeoutMs=x"]) expect((await request.get(read + query)).status(), query).toBe(400);
+  });
+
+  test("bad requests are refused, and unknown names are NOT_FOUND", async ({ request }) => {
+    for (const data of [
+      { op: "group-create", group: "", startId: "" },
+      { op: "group-create", group: "✓".repeat(43), startId: "" },
+      { op: "group-create", group: GROUP, startId: "0x1" },
+      { op: "group-move", group: GROUP, nextId: "0" },
+      { op: "group-delete" },
+      { op: "group-ack", group: GROUP, ids: [] },
+      { op: "group-ack", group: GROUP, ids: "1" },
+      { op: "group-ack", group: GROUP, ids: ["0"] },
+      { op: "group-nack", group: GROUP, ids: ["1"], delayMs: -1 },
+    ])
+      expect((await op(request, data)).status(), JSON.stringify(data)).toBe(400);
+
+    const missing = `missing-${Date.now()}`;
+    expect((await request.get(url("groups", missing))).status()).toBe(404);
+    expect((await op(request, { op: "group-create", group: GROUP, startId: "" }, missing)).status()).toBe(404);
+    expect((await request.get(url("info", missing))).status()).toBe(404);
+    expect((await op(request, { op: "group-delete", group: "no such group" })).status()).toBe(404);
   });
 });
 

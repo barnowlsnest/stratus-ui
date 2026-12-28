@@ -1,5 +1,6 @@
-import { NextResponse, type NextRequest } from "next/server";
-import { connectionFor, fail, parseId, topicFor } from "@/lib/server/api";
+import type { NextRequest } from "next/server";
+import { connectionFor, parseId, topicFor } from "@/lib/server/api";
+import { failStream, invalid, sse, SSE_HEADERS } from "@/lib/server/sse";
 import { firstIdSince, openTail, StratusError, toError, toRecord } from "@/lib/server/stratus";
 import { parseInstant } from "@/lib/time";
 
@@ -8,18 +9,6 @@ export const dynamic = "force-dynamic";
 /** Practical bounds for one tail: far beyond any UI use, well inside a gRPC duration. */
 const MAX_RECORDS = 100_000;
 const MAX_TIMEOUT_SEC = 3600;
-
-const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-
-const SSE_HEADERS = { "Content-Type": "text/event-stream", "Cache-Control": "no-store, no-transform", Connection: "keep-alive" };
-
-/** EventSource cannot read a failed response, so it gets the error as an event; other clients get the usual JSON. */
-const wantsEvents = (req: NextRequest) => req.headers.get("accept")?.includes("text/event-stream") ?? false;
-const sseError = (error: string, code?: string) => new Response(sse("error", { error, code }), { headers: SSE_HEADERS });
-
-function invalid(req: NextRequest, error: string): Response {
-  return wantsEvents(req) ? sseError(error) : NextResponse.json({ error }, { status: 400 });
-}
 
 /**
  * Live tail as server-sent events: `records`, then `end` or `error`. It starts at the ID `start`,
@@ -46,8 +35,7 @@ export async function GET(req: NextRequest) {
     if (since) from = await firstIdSince(conn, topic, since);
     records = openTail(conn, topic, from, max || 100, timeout || 30);
   } catch (e) {
-    const err = toError(e);
-    return wantsEvents(req) ? sseError(err.message, err.code) : fail(err);
+    return failStream(req, e);
   }
   const encoder = new TextEncoder();
 

@@ -27,8 +27,8 @@ export function topicFor(req: NextRequest): string {
   return topic;
 }
 
-/** The HTTP status of errors that are not simply a failed call to Stratus. NOT_FOUND is a topic nothing was appended to yet. */
-const STATUS: Record<string, number> = { NO_CONNECTION: 409, NO_SUCH_CONNECTION: 404, NOT_FOUND: 404, INVALID_TOPIC: 400 };
+/** The HTTP status of errors that are not simply a failed call to Stratus. NOT_FOUND is a topic nothing was appended to yet, or a group that does not exist. */
+const STATUS: Record<string, number> = { NO_CONNECTION: 409, NO_SUCH_CONNECTION: 404, NOT_FOUND: 404, INVALID_TOPIC: 400, GROUP_EXISTS: 409 };
 
 export function fail(e: unknown, status = 502): NextResponse<ApiError> {
   if (e instanceof StratusError) return NextResponse.json({ error: e.message, code: e.code }, { status: STATUS[e.code] ?? status });

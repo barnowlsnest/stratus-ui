@@ -202,6 +202,124 @@ test("appends to a topic and shows only that topic", async ({ page }) => {
   await expect(page.getByText(`topic ${topic}`)).toHaveCount(2);
 });
 
+test("picks a topic from the server's list, and creates, moves and deletes a group in it", async ({ page }) => {
+  await openConnection(page);
+  // Fixed, so repeated runs do not use up the server's topics; the group is new every run and deleted at the end.
+  const topic = "e2e-ui-groups";
+  const group = `group-${Date.now()}`;
+  for (const payload of ["one", "two"]) await appendThroughDialog(page, payload, topic);
+
+  await page.getByRole("button", { name: "LIST", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: topic, exact: true }).click();
+  await expect(page.getByLabel("Current topic")).toHaveValue(topic);
+
+  await page.getByRole("link", { name: "GROUPS" }).click();
+  await page.getByRole("button", { name: "NEW GROUP" }).click();
+  await page.getByRole("dialog").getByLabel("GROUP").fill(group);
+  await page.getByRole("button", { name: "CREATE GROUP" }).click();
+  await expect(page.getByText(`group ${group} created`)).toBeVisible();
+  const row = page.getByRole("row").filter({ hasText: group });
+  await expect(row).toBeVisible();
+  // The console has left the group once it has no members.
+  await expect(row.getByRole("cell").nth(5)).toHaveText("0");
+
+  const end = await page.evaluate(async (t) => (await (await fetch(`/api/info?topic=${t}`)).json()).range.end as number, topic);
+  await row.getByRole("button", { name: `MOVE ${group}` }).click();
+  await page.getByLabel("NEXT ID").fill(String(end));
+  await page.getByRole("dialog").getByRole("button", { name: "MOVE GROUP", exact: true }).click();
+  await expect(row.getByRole("cell").nth(0)).toHaveText(`#${end - 1}`);
+  await expect(row.getByRole("cell").nth(1)).toHaveText("1");
+
+  // Cancelling keeps it.
+  await row.getByRole("button", { name: `DELETE ${group}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "CANCEL" }).click();
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: `DELETE ${group}` }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "DELETE GROUP", exact: true }).click();
+  await expect(page.getByText(`group ${group} deleted`)).toBeVisible();
+  await expect(row).toBeHidden();
+
+  await switchTopic(page, `e2e-missing-${Date.now()}`);
+  await expect(page.getByText("this topic does not exist yet")).toBeVisible();
+  await expect(page.getByRole("button", { name: "NEW GROUP" })).toBeDisabled();
+});
+
+test("joins a group, acks and nacks its records, and leaves", async ({ page }) => {
+  await openConnection(page);
+  const topic = "e2e-ui-groups";
+  const group = `join-${Date.now()}`;
+  const payloads = ["first", "second", "third"].map((p) => `${p} ${Date.now()}`);
+  for (const payload of payloads) await appendThroughDialog(page, payload, topic);
+  await switchTopic(page, topic);
+  const end = await page.evaluate(async (t) => (await (await fetch(`/api/info?topic=${t}`)).json()).range.end as number, topic);
+  const ids = [end - 2, end - 1, end];
+  await page.getByRole("link", { name: "GROUPS" }).click();
+
+  const dialog = page.getByRole("dialog");
+  const row = page.getByRole("row").filter({ hasText: group });
+  const held = page.getByRole("list", { name: "Held records" }).getByRole("listitem");
+  const members = row.getByRole("cell").nth(5);
+  const fillJoin = async (timeout: string) => {
+    await dialog.getByLabel("MAX UNACKED").fill("3");
+    await dialog.getByLabel("ACK TIMEOUT").fill(timeout);
+    await dialog.getByRole("button", { name: "JOIN GROUP" }).click();
+  };
+
+  await page.getByRole("button", { name: "NEW GROUP" }).click();
+  await dialog.getByLabel("GROUP").fill(group);
+  await dialog.getByLabel("START ID").fill(String(ids[0]));
+  await dialog.getByRole("button", { name: "CREATE AND JOIN" }).click();
+  await expect(dialog.getByRole("button", { name: "JOIN GROUP" })).toBeDisabled();
+  await fillJoin("1m");
+  await expect(held).toHaveCount(3);
+  await expect(members).toHaveText("1");
+  await expect(row.getByRole("button", { name: `JOIN ${group}` })).toBeDisabled();
+
+  await held.filter({ hasText: payloads[0] }).getByRole("button", { name: new RegExp(payloads[0]) }).click();
+  await expect(dialog.locator("pre")).toHaveText(payloads[0]);
+  await dialog.getByRole("button", { name: "CLOSE", exact: true }).last().click();
+
+  await page.getByRole("button", { name: `ACK #${ids[0]}`, exact: true }).click();
+  await expect(held).toHaveCount(2);
+  await expect(row.getByRole("cell").nth(0)).toHaveText(`#${ids[0]}`);
+
+  // Without a delay a nacked record comes straight back; with one it waits.
+  await page.getByRole("button", { name: `NACK #${ids[1]}` }).click();
+  await dialog.getByRole("button", { name: "NACK RECORD" }).click();
+  await expect(page.getByText("received 4")).toBeVisible();
+  await expect(held).toHaveCount(2);
+  await page.getByRole("button", { name: `NACK #${ids[1]}` }).click();
+  await dialog.getByLabel("DELAY").fill("1h");
+  await dialog.getByRole("button", { name: "NACK RECORD" }).click();
+  await expect(held).toHaveCount(1);
+  await expect(row.getByRole("cell").nth(3)).toHaveText("1");
+  await page.getByRole("button", { name: "ACK ALL" }).click();
+  await expect(held).toHaveCount(0);
+  await expect(page.getByText("waiting for records")).toBeVisible();
+
+  // Leaving the page leaves the group, though no record is on its way.
+  await expect(members).toHaveText("1");
+  await page.getByRole("link", { name: "RECORDS" }).click();
+  await page.getByRole("link", { name: "GROUPS" }).click();
+  await expect(members).toHaveText("0");
+
+  // A record held too long ends the read, and nothing joins again by itself.
+  await row.getByRole("button", { name: `MOVE ${group}` }).click();
+  await dialog.getByLabel("NEXT ID").fill(String(ids[2]));
+  await dialog.getByRole("button", { name: "MOVE GROUP", exact: true }).click();
+  await row.getByRole("button", { name: `JOIN ${group}` }).click();
+  await fillJoin("1s");
+  await expect(held).toHaveCount(1);
+  await expect(page.getByText("read ended: ABORTED")).toBeVisible();
+  await expect(held).toHaveCount(0);
+  await expect(members).toHaveText("0");
+  await page.getByRole("button", { name: "CLOSE", exact: true }).click();
+
+  await row.getByRole("button", { name: `DELETE ${group}` }).click();
+  await dialog.getByRole("button", { name: "DELETE GROUP", exact: true }).click();
+  await expect(row).toBeHidden();
+});
+
 test("deletes and reconciles from the Operations page", async ({ page }) => {
   await openConnection(page);
   await appendThroughDialog(page, "operations");

@@ -1,7 +1,7 @@
 import "server-only";
-import { status, type ServiceError } from "@grpc/grpc-js";
+import { InterceptingCall, status, type Interceptor, type ServiceError } from "@grpc/grpc-js";
 import { createStratusClient, type OutputRecord, type Range, type StratusClient } from "ts-stratus";
-import type { AddResult, DeleteResult, StreamInfo, StreamRange, StreamRecord, TimePage } from "@/lib/types";
+import type { AddResult, DeleteResult, GroupInfo, StreamInfo, StreamRange, StreamRecord, TimePage } from "@/lib/types";
 import type { Connection } from "./connections";
 
 /** One response is held in memory whole; a range of very large records past this is refused instead. */
@@ -9,12 +9,12 @@ const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 const clients = new Map<string, StratusClient>();
 
-const build = (c: Connection): StratusClient =>
+const build = (c: Connection, interceptors: Interceptor[] = []): StratusClient =>
   createStratusClient({
     address: c.address,
     token: c.token ?? "",
     tls: c.transport === "plaintext" ? false : c.transport === "tls-ca" && c.caFile ? { caFile: c.caFile } : true,
-    channelOptions: { "grpc.max_receive_message_length": MAX_RESPONSE_BYTES },
+    channelOptions: { "grpc.max_receive_message_length": MAX_RESPONSE_BYTES, interceptors },
   });
 
 function clientFor(c: Connection): StratusClient {
@@ -167,6 +167,133 @@ export function deleteUpTo(c: Connection, topic: string, endId: string): Promise
 
 export function reconcile(c: Connection, topic: string): Promise<StreamRange> {
   return run(async () => range(await clientFor(c).reconcileCache({ topic, deadlineMs: 60_000 })));
+}
+
+/** Runs a call that came with consumer groups; an older server does not know it. */
+async function runGroups<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await run(fn);
+  } catch (e) {
+    if (e instanceof StratusError && e.code === "UNIMPLEMENTED") throw new StratusError("Listing topics and consumer groups need Stratus v1.15.0 or newer", e.code);
+    throw e;
+  }
+}
+
+/** The names of all topics, sorted; the default stream is the empty name. */
+export function listTopics(c: Connection): Promise<string[]> {
+  return runGroups(() => clientFor(c).listTopics({ deadlineMs: 5_000 }));
+}
+
+export function listGroups(c: Connection, topic: string): Promise<GroupInfo[]> {
+  return runGroups(async () =>
+    (await clientFor(c).listGroups({ topic, deadlineMs: 5_000 })).map((g) => ({
+      name: g.name,
+      position: safe(g.position),
+      lag: safe(g.lag),
+      held: safe(g.held),
+      delayed: safe(g.delayed),
+      ackedAhead: safe(g.ackedAhead),
+      members: safe(g.members),
+      removed: safe(g.removedRecords),
+    })),
+  );
+}
+
+/** How long a new group may take to appear, and how often the list is asked for it. */
+const CREATE_MS = 10_000;
+const CREATE_POLL_MS = 50;
+
+/**
+ * Creates a group. The server does that only when a consumer joins, so this joins and, as soon as the
+ * group is there, leaves, which gives back the record it may have been handed. A group that exists is
+ * refused: joining it would take a record from its consumers for a moment.
+ */
+export async function createGroup(c: Connection, topic: string, group: string, startId: string): Promise<void> {
+  const exists = async () => (await listGroups(c, topic)).some((g) => g.name === group);
+  if (await exists()) throw new StratusError(`Group ${group} already exists`, "GROUP_EXISTS");
+  const member = openMembership(c, topic, group, { startId: BigInt(startId || 0), maxUnacked: 1, ackTimeoutMs: 30_000 });
+  try {
+    // A refused join fails here. A successful one says nothing until a record comes, which may be never, so the list is asked too.
+    let failure: unknown;
+    const joined = member.batches.next().then(
+      () => undefined,
+      (e: unknown) => {
+        failure = e;
+      },
+    );
+    for (const until = Date.now() + CREATE_MS; Date.now() < until; ) {
+      await Promise.race([joined, new Promise((resolve) => setTimeout(resolve, CREATE_POLL_MS))]);
+      if (failure) throw toError(failure);
+      if (await exists()) return;
+    }
+    throw new StratusError(`Group ${group} was not created within ${CREATE_MS / 1000}s`, "DEADLINE_EXCEEDED");
+  } finally {
+    member.leave();
+  }
+}
+
+/** Makes `nextId` the next record the group gets. The server refuses it while the group has members. */
+export function moveGroup(c: Connection, topic: string, group: string, nextId: string): Promise<void> {
+  return runGroups(() => clientFor(c).setGroupPosition(group, BigInt(nextId), { topic, deadlineMs: 10_000 }));
+}
+
+/** The server refuses it while the group has members. */
+export function deleteGroup(c: Connection, topic: string, group: string): Promise<void> {
+  return runGroups(() => clientFor(c).deleteGroup(group, { topic, deadlineMs: 10_000 }));
+}
+
+/** A consumer's place in a group. */
+export interface Membership {
+  /** The records in the batches the server sends them in. */
+  batches: AsyncGenerator<OutputRecord[], void>;
+  /** Leaves at once, even while waiting for a record; what is held goes back to the group. */
+  leave: () => void;
+}
+
+/** Joins a group that exists; joining any other name would create it. */
+export async function joinGroup(c: Connection, topic: string, group: string, maxUnacked: number, ackTimeoutMs: number): Promise<Membership> {
+  if (!(await listGroups(c, topic)).some((g) => g.name === group)) throw new StratusError(`Group ${group} does not exist`, "NOT_FOUND");
+  return openMembership(c, topic, group, { maxUnacked, ackTimeoutMs });
+}
+
+/**
+ * Joins a group once its batches are read. It uses a client of its own: ending the generator only
+ * takes effect at the next batch, which may never come, so `leave` cancels the call underneath.
+ */
+function openMembership(c: Connection, topic: string, group: string, options: { startId?: bigint; maxUnacked: number; ackTimeoutMs: number }): Membership {
+  let left = false;
+  const calls = new Set<InterceptingCall>();
+  const cancel = (call: InterceptingCall) => call.cancelWithStatus(status.CANCELLED, "left the group");
+  const track: Interceptor = (options, nextCall) => {
+    const call: InterceptingCall = new InterceptingCall(nextCall(options), {
+      start(metadata, listener, next) {
+        next(metadata, listener);
+        calls.add(call);
+        if (left) cancel(call);
+      },
+    });
+    return call;
+  };
+  const client = build(c, [track]);
+  return {
+    batches: client.readGroup(group, { ...options, topic }),
+    leave: () => {
+      if (left) return;
+      left = true;
+      calls.forEach(cancel);
+      client.close();
+    },
+  };
+}
+
+/** Marks records as processed, all or none. */
+export function ackGroup(c: Connection, topic: string, group: string, ids: string[]): Promise<void> {
+  return runGroups(() => clientFor(c).ackGroup(group, ids.map(BigInt), { topic, deadlineMs: 10_000 }));
+}
+
+/** Gives records back to the group, to be delivered again after the delay. */
+export function nackGroup(c: Connection, topic: string, group: string, ids: string[], delayMs: number): Promise<void> {
+  return runGroups(() => clientFor(c).nackGroup(group, ids.map(BigInt), { topic, delayMs, deadlineMs: 10_000 }));
 }
 
 /** Yields at most `n` records, then returns, which cancels the underlying call. */

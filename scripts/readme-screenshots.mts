@@ -96,6 +96,25 @@ await page.getByRole("button", { name: "DELETE RECORDS" }).click();
 await page.getByText("stream now #10").waitFor();
 await shot(page, "delete");
 
+// Consumer groups at different positions, one of them read by the console itself
+await page.goto("/groups");
+for (const group of ["billing", "shipping"]) {
+  const res = await page.request.post(`/api/ops?conn=${conn}`, { data: { op: "group-create", group, startId: "" } });
+  if (!res.ok()) throw new Error(`creating ${group} failed: ${await res.text()}`);
+}
+await page.getByRole("button", { name: "JOIN shipping" }).click();
+await page.getByLabel("MAX UNACKED").fill("4");
+await page.getByLabel("ACK TIMEOUT").fill("1m");
+await page.getByRole("button", { name: "JOIN GROUP" }).click();
+await page.getByRole("button", { name: "ACK #10", exact: true }).click();
+await page.getByRole("button", { name: "ACK #11", exact: true }).click();
+await page.getByRole("button", { name: "ACK #15", exact: true }).waitFor();
+const shipping = page.getByRole("row", { name: /shipping/ });
+await shipping.getByRole("cell", { name: "#11", exact: true }).waitFor();
+await shipping.getByRole("cell", { name: "4", exact: true }).waitFor();
+await shot(page, "groups");
+await page.getByRole("button", { name: "LEAVE" }).click();
+
 // Connections: one server up, one down
 await page.goto("/connections");
 await page.getByText("OFFLINE").waitFor();

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { parseInstant, parseTime } from "../src/lib/time";
+import { parseInstant, parseTime, parseDuration } from "../src/lib/time";
 
 // No server or browser: how typed times are read.
 const now = new Date(2026, 0, 15, 12, 30, 45, 678);
@@ -25,4 +25,9 @@ test("refuses anything else", () => {
     expect(parseTime(text, now), text).toBeNull();
   }
   expect(parseInstant("2026-01-02 09:00")).toBeNull();
+});
+
+test("reads durations, and refuses what is not one", () => {
+  expect(["30", "30s", "5m", "1h", "500ms", "0"].map(parseDuration)).toEqual([30_000, 30_000, 300_000, 3_600_000, 500, 0]);
+  for (const bad of ["", "abc", "-1s", "1.5s", "1d"]) expect(parseDuration(bad), bad).toBeNull();
 });

@@ -10,7 +10,7 @@ export class ApiFailure extends Error {
   }
 }
 
-/** Stratus says NOT_FOUND only for a topic that does not exist; the first append creates it. */
+/** For a read of a topic, or of its list of groups, NOT_FOUND means the topic does not exist; the first append creates it. */
 export const isMissingTopic = (e: unknown): boolean => e instanceof ApiFailure && e.code === "NOT_FOUND";
 
 /** JSON fetch against our own route handlers; throws an ApiFailure carrying the server's message. */
