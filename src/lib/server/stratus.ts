@@ -199,25 +199,36 @@ export function listGroups(c: Connection, topic: string): Promise<GroupInfo[]> {
   );
 }
 
-/** How long a new group's first record is waited for; a join has no other sign of success. */
-const JOIN_MS = 2_000;
+/** How long a new group may take to appear, and how often the list is asked for it. */
+const CREATE_MS = 10_000;
+const CREATE_POLL_MS = 50;
 
 /**
- * Creates a group. The server does that only when a consumer joins, so this joins and leaves at once,
- * which gives back the record it may have been handed. A group that exists is refused: joining it
- * would take a record from its consumers for a moment.
+ * Creates a group. The server does that only when a consumer joins, so this joins and, as soon as the
+ * group is there, leaves, which gives back the record it may have been handed. A group that exists is
+ * refused: joining it would take a record from its consumers for a moment.
  */
 export async function createGroup(c: Connection, topic: string, group: string, startId: string): Promise<void> {
   const exists = async () => (await listGroups(c, topic)).some((g) => g.name === group);
   if (await exists()) throw new StratusError(`Group ${group} already exists`, "GROUP_EXISTS");
+  const member = openMembership(c, topic, group, { startId: BigInt(startId || 0), maxUnacked: 1, ackTimeoutMs: 30_000 });
   try {
-    await runGroups(async () => {
-      const options = { topic, startId: BigInt(startId || 0), maxUnacked: 1, ackTimeoutMs: 30_000, deadlineMs: JOIN_MS };
-      for await (const _ of clientFor(c).readGroup(group, options)) break;
-    });
-  } catch (e) {
-    // No record was waiting, so the join ran until its deadline. The list says whether it got as far as creating the group.
-    if (!(e instanceof StratusError && e.code === "DEADLINE_EXCEEDED" && (await exists()))) throw e;
+    // A refused join fails here. A successful one says nothing until a record comes, which may be never, so the list is asked too.
+    let failure: unknown;
+    const joined = member.batches.next().then(
+      () => undefined,
+      (e: unknown) => {
+        failure = e;
+      },
+    );
+    for (const until = Date.now() + CREATE_MS; Date.now() < until; ) {
+      await Promise.race([joined, new Promise((resolve) => setTimeout(resolve, CREATE_POLL_MS))]);
+      if (failure) throw toError(failure);
+      if (await exists()) return;
+    }
+    throw new StratusError(`Group ${group} was not created within ${CREATE_MS / 1000}s`, "DEADLINE_EXCEEDED");
+  } finally {
+    member.leave();
   }
 }
 
@@ -239,13 +250,17 @@ export interface Membership {
   leave: () => void;
 }
 
-/**
- * Joins a group that exists; joining any other name would create it. It uses a client of its own:
- * ending the generator only takes effect at the next batch, which may never come, so `leave`
- * cancels the call underneath.
- */
+/** Joins a group that exists; joining any other name would create it. */
 export async function joinGroup(c: Connection, topic: string, group: string, maxUnacked: number, ackTimeoutMs: number): Promise<Membership> {
   if (!(await listGroups(c, topic)).some((g) => g.name === group)) throw new StratusError(`Group ${group} does not exist`, "NOT_FOUND");
+  return openMembership(c, topic, group, { maxUnacked, ackTimeoutMs });
+}
+
+/**
+ * Joins a group once its batches are read. It uses a client of its own: ending the generator only
+ * takes effect at the next batch, which may never come, so `leave` cancels the call underneath.
+ */
+function openMembership(c: Connection, topic: string, group: string, options: { startId?: bigint; maxUnacked: number; ackTimeoutMs: number }): Membership {
   let left = false;
   const calls = new Set<InterceptingCall>();
   const cancel = (call: InterceptingCall) => call.cancelWithStatus(status.CANCELLED, "left the group");
@@ -261,7 +276,7 @@ export async function joinGroup(c: Connection, topic: string, group: string, max
   };
   const client = build(c, [track]);
   return {
-    batches: client.readGroup(group, { topic, maxUnacked, ackTimeoutMs }),
+    batches: client.readGroup(group, { ...options, topic }),
     leave: () => {
       if (left) return;
       left = true;

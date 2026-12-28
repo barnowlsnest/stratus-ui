@@ -52,7 +52,7 @@ function NewGroupForm({ onDone, onCancel, onJoin }: FormProps & { onJoin: (group
   return (
     <>
       <Desc>
-        Create a consumer group on <Target topic={topic} />. The server creates one when a consumer joins, so the console joins and leaves again, which can take a few seconds.
+        Create a consumer group on <Target topic={topic} />. The server creates one when a consumer joins, so the console joins and leaves again.
       </Desc>
       <Field label="GROUP" hint={problem ? <span className="not-italic text-red">{problem}</span> : "used exactly as typed"}>
         <Input autoComplete="off" spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} />
